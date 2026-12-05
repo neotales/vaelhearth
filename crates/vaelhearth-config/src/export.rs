@@ -257,7 +257,7 @@ pub fn export_project(project: &Project, format: ExportFormat) -> Result<String,
                 doc.set(&entry.key, &entry.value);
             }
         }
-        return Ok(doc.source().to_owned());
+        return Ok(doc.to_string());
     }
 
     let manifest = build_export_manifest(project);

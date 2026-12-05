@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod m4_cmd;
 mod tools_cmd;
 mod vaults_cmd;
 
@@ -12,6 +13,10 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use m4_cmd::{
+    CacheCommands, ConfigCommands, ExportArgs, ShellCommands, WorkspaceCommands, handle_cache_cmd,
+    handle_config_cmd, handle_export_cmd, handle_shell_cmd, handle_workspace_cmd,
+};
 use tools_cmd::{
     RuntimeCommands, ToolCommands, ToolUseArgs, handle_runtime_cmd, handle_tool_cmd,
     handle_tool_use,
@@ -122,6 +127,28 @@ enum Commands {
     Vault {
         #[command(subcommand)]
         sub: VaultCommands,
+    },
+    /// Emit shell hook activation/deactivation scripts
+    Shell {
+        #[command(subcommand)]
+        sub: ShellCommands,
+    },
+    /// Inspect or modify global/project configuration TOML files
+    Config {
+        #[command(subcommand)]
+        sub: ConfigCommands,
+    },
+    /// Discover and inspect multi-project workspaces
+    Workspace {
+        #[command(subcommand)]
+        sub: WorkspaceCommands,
+    },
+    /// Export normalized manifest (including evaluated `.vaelenv.ts`) to yaml/json/toml/dotenv
+    Export(ExportArgs),
+    /// Inspect or clear `.vaelenv.ts` static evaluation cache
+    Cache {
+        #[command(subcommand)]
+        sub: CacheCommands,
     },
     /// Inspect project contexts
     Context {
@@ -598,6 +625,32 @@ fn dispatch(cli: Cli, cancellation: &TaskCancellation) -> Result<i32, Diagnostic
             cli.format,
             sub,
         ),
+        Commands::Shell { sub } => handle_shell_cmd(
+            cli.project.as_deref(),
+            &cwd,
+            &active_ctx,
+            !cli.no_cache,
+            sub,
+        ),
+        Commands::Config { sub } => {
+            handle_config_cmd(cli.project.as_deref(), &cwd, cli.format, sub)
+        }
+        Commands::Workspace { sub } => handle_workspace_cmd(
+            cli.project.as_deref(),
+            &cwd,
+            &active_ctx,
+            !cli.no_cache,
+            cli.format,
+            sub,
+        ),
+        Commands::Export(args) => handle_export_cmd(
+            cli.project.as_deref(),
+            &cwd,
+            &active_ctx,
+            !cli.no_cache,
+            &args,
+        ),
+        Commands::Cache { sub } => handle_cache_cmd(cli.format, sub),
         Commands::Context { sub } => {
             let loaded = load_project(
                 cli.project.as_deref(),

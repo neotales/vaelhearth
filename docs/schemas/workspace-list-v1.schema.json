@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Vaelhearth Workspace List v1",
+  "type": "object",
+  "required": ["schema_version", "root", "members"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "root": { "type": "string" },
+    "members": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "path", "entry", "valid"],
+        "properties": {
+          "name": { "type": "string" },
+          "path": { "type": "string" },
+          "entry": { "type": "string" },
+          "tasks": { "type": "integer", "minimum": 0 },
+          "jobs": { "type": "integer", "minimum": 0 },
+          "valid": { "type": "boolean" },
+          "error": { "type": ["string", "null"] }
+        }
+      }
+    }
+  }
+}

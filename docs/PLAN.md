@@ -182,20 +182,20 @@ Maintain `vaeljs-lite-core` as the primary engine unless we hit concrete blocker
 
 | Area | `neoenv` (`nenv`) Behavior | Vaelhearth (`vhearth` / `vh`) Plan | Status |
 | --- | --- | --- | --- |
-| **CLI root & shortcuts** | `init`, `validate`, `inspect`, `exec`/`x`, `run`/`r`, `<task>`, `self init\|use`, `completion` | Full parity on `vhearth` / `vh`; add `export` and `cache` | M1 / M4 |
-| **Config formats** | `neoenv.{yaml,yml,toml}`, `.neoenv` | `.vaelenv.ts`, `vaelenv.ts`, `vaelenv.{yaml,yml,toml,json,jsonc}`, `.vaelenv` | M1 |
+| **CLI root & shortcuts** | `init`, `validate`, `inspect`, `exec`/`x`, `run`/`r`, `<task>`, `self init\|use`, `completion` | Full parity on `vhearth` / `vh`; add `export` and `cache` | Complete (M1 / M4) |
+| **Config formats** | `neoenv.{yaml,yml,toml}`, `.neoenv` | `.vaelenv.ts`, `vaelenv.ts`, `vaelenv.{yaml,yml,toml,json,jsonc}`, `.vaelenv` | Complete (M1) |
 | **Go-compat profile** | `--profile go` compat dialect | **Deliberately dropped** (clean greenfield `vaelenv` v1 schema) | Dropped |
-| **Env & dotenv** | `neotales-env` + `neotales-dotenv`, `EntryFilter`, private overlay, redaction, `SourceSpan` | Full parity + `nv://` secret resolution and `.vaelenv` multi-tool compatibility | M1 / M3 |
-| **Tasks** | DAG (`needs`), `before`/`after` hooks, `extends`/templates, `parameters`, `outputs`, closed `if`/`force` predicates, `task list\|help\|plan\|run\|complete` | Full parity + inline `use: vaeljs` & `.vaelenv.ts` JS callbacks | M1 |
-| **Jobs** | Ordered `steps:` (`task` ref or `run`), distinct namespace from `tasks:`, `job list\|help\|plan\|run` | Full parity + `use: vaeljs` steps and `schedule:` support (no inert keys) | M1 / M6 |
-| **Runners** | `exec`, `portable` (`neotales-exec-script`), `render` (gotmpl), explicit script runtimes, local/global task packages | `exec`, `portable`, `vaeljs`, explicit runtimes (`neotales-run-script`). `render` replaced by `vael:template` + `vael:fs` in `vaeljs` | M1 |
-| **Tools & Runtimes** | Custom installer + 9 runtimes, `tool plan\|lock\|verify\|install\|list\|which\|where\|use\|remove\|update\|pin\|unpin\|purge\|cleanup`, `runtime list\|where` | Parity via `submodules/rs-ospm` + `vaelenv.lock` + receipts + imperative `vael:tools` inside tasks + Linux musl fix | M2 |
-| **Secrets / Vaults** | Env/dotenv redaction only (no native vault provider) | Full `submodules/rs-vaults` integration (`nv://`), `vael:vaults`, `vh vault ...`, automatic redaction | M3 |
-| **Shell & Config** | `shell activate <5 shells>`, `config list\|get\|set\|unset`, `context current\|list`, `workspace list` | Full parity + `.vaelenv.ts` static cache & `vh export` | M1 / M4 |
+| **Env & dotenv** | `neotales-env` + `neotales-dotenv`, `EntryFilter`, private overlay, redaction, `SourceSpan` | Full parity + `nv://` secret resolution and `.vaelenv` multi-tool compatibility | Complete (M1 / M3) |
+| **Tasks** | DAG (`needs`), `before`/`after` hooks, `extends`/templates, `parameters`, `outputs`, closed `if`/`force` predicates, `task list\|help\|plan\|run\|complete` | Full parity + inline `use: vaeljs` & `.vaelenv.ts` JS callbacks | Complete (M1) |
+| **Jobs** | Ordered `steps:` (`task` ref or `run`), distinct namespace from `tasks:`, `job list\|help\|plan\|run` | Full parity + `use: vaeljs` steps and `schedule:` support (no inert keys) | M1 done / M6 |
+| **Runners** | `exec`, `portable` (`neotales-exec-script`), `render` (gotmpl), explicit script runtimes, local/global task packages | `exec`, `portable`, `vaeljs`, explicit runtimes (`neotales-run-script`). `render` replaced by `vael:template` + `vael:fs` in `vaeljs` | Complete (M1) |
+| **Tools & Runtimes** | Custom installer + 9 runtimes, `tool plan\|lock\|verify\|install\|list\|which\|where\|use\|remove\|update\|pin\|unpin\|purge\|cleanup`, `runtime list\|where` | Parity via `submodules/rs-ospm` + `vaelenv.lock` + receipts + imperative `vael:tools` inside tasks + Linux musl fix | Complete (M2) |
+| **Secrets / Vaults** | Env/dotenv redaction only (no native vault provider) | Full `submodules/rs-vaults` integration (`nv://`), `vael:vaults`, `vh vault ...`, automatic redaction | Complete (M3) |
+| **Shell & Config** | `shell activate <5 shells>`, `config list\|get\|set\|unset`, `context current\|list`, `workspace list` | Full parity + `.vaelenv.ts` static cache & `vh export` | Complete (M1 / M4) |
 | **Trust & Remote** | Machine-owned trust store (`trust status\|add\|remove`), pinned commit remote modules (`remote inspect\|fetch\|install\|update\|clear`) | Full parity + capability grants for `vael:tools`, `vael:vaults`, and `vael:inventory` | M5 |
 | **Inventory / SSH / Ship** | `inventory list`; `ssh`, `scp`, `ship` stubbed with "not implemented yet" | Real `inventory:` + `vael:inventory` + `vael:ssh` scripted via `use: vaeljs` (preserving per-host `connect` trust & clear denial messages) | M5 |
 | **Cron / Scheduling** | Inert `Job.Cron` refused in `neoenv` | First-class `schedule:` / `cron:` + `vh schedule` + OS scheduler export (`systemd`/`cron`/`launchd`/Task Scheduler) | M6 |
-| **JSON Schemas** | `diagnostic-v1`, `validation-v1`, `inspection-v1/v2`, `workspace-list-v1` | Checked-in `docs/schemas/*-v1.schema.json` enforced by integration tests | M1 / M4 |
+| **JSON Schemas** | `diagnostic-v1`, `validation-v1`, `inspection-v1/v2`, `workspace-list-v1` | Checked-in `docs/schemas/*-v1.schema.json` enforced by integration tests | Complete (M1 / M4) |
 
 ---
 
@@ -225,13 +225,13 @@ Both repositories will be mounted as git submodules under `submodules/`:
 
 ## 7. Phased Milestone Roadmap
 
-### Milestone 0 — Repository Bootstrap & API Prototyping (`prototypes` branch)
+### Milestone 0 — Repository Bootstrap & API Prototyping (`prototypes` branch) — **Complete**
 - Initialize `dev` (`README.md`, `LICENSE.md`, `docs/PLAN.md`) and orphaned `prototypes` branch.
 - Prototype the `HostModule` extension trait in `vaeljs-lite-core` so embedders can register custom `vael:*` modules (`vael:hearth`, `vael:tasks`, `vael:tools`, `vael:vaults`).
 - Experiment on `prototypes` with `.vaelenv.ts` ergonomics (`export default defineEnv({...})` vs top-level registration helpers) and static JSON/YAML/TOML cache generation.
 - Validate inline `use: vaeljs` YAML task execution with `vael:ssh`.
 
-### Milestone 1 — First Working Milestone: Project Setup, Env/Dotenv, Tasks & Jobs
+### Milestone 1 — First Working Milestone: Project Setup, Env/Dotenv, Tasks & Jobs — **Complete**
 **Goal:** Deliver a usable `vhearth` / `vh` CLI supporting project discovery, env/dotenv resolution, DAG tasks, ordered jobs, and embedded VaelJS (`vael:*`-only).
 - Scaffold the Rust workspace (`apps/vhearth`, `vaelhearth-{core,config,policy,js,runtime}`).
 - Implement config loading & normalization for `.vaelenv`, `vaelenv.{yaml,yml,toml,json,jsonc}`, and `.vaelenv.ts` / `vaelenv.ts`, with `SourceSpan` provenance, `EntryFilter`, and bounded `.vaelenv.local.*` overlays.
@@ -242,23 +242,23 @@ Both repositories will be mounted as git submodules under `submodules/`:
 - Check in `diagnostic-v1`, `validation-v1`, `inspection-v1` JSON schemas + full unit/integration test suite (including process-tree cancellation).
 - **Exit Criteria:** Users can initialize, validate, inspect, plan, and run DAG tasks, ordered jobs, and inline `use: vaeljs` scripts (including `vael:ssh` imports) with `.vaelenv.ts`, `vaelenv.yaml`, `.vaelenv`, and `.env` files.
 
-### Milestone 2 — Tools & Runtimes (`submodules/rs-ospm` + `vael:tools`)
+### Milestone 2 — Tools & Runtimes (`submodules/rs-ospm` + `vael:tools`) — **Complete**
 - Add `submodules/rs-ospm` and `crates/vaelhearth-tools`.
 - Implement declarative `tools:` section, `vaelenv.lock`, SHA-256 verification, atomic receipt-based installs, and `vh tool {plan,lock,verify,install,list,which,where,use,remove,update,pin,unpin,purge,cleanup}` + `vh runtime {list,where}` + `vh self use`.
 - Implement `vael:tools` JS API for imperative in-task tool installation (`installTool`, `ensureTool`, `whichTool`, `toolPath`), gated by capability policy.
-- Upstream improvements into `rs-ospm` (unified facade, lockfile/receipts, musl detection).
+- Upstream improvements into `rs-ospm` (Linux glibc/musl libc detection and `target_triple_hint()`).
 
-### Milestone 3 — Secrets & Vaults (`submodules/rs-vaults` + `vael:vaults`)
-- Add `submodules/rs-vaults` and `crates/vaelhearth-vaults`.
-- Support `nv://` secret references inside `env:`, `dotenv:`, and task/job scopes, with automatic redaction across `inspect`, diagnostics, and captured output.
-- Implement `vael:vaults` JS API (`get`, `getMany`, `set`, `list`, `open`) and `vh vault {status,get,list}` commands.
-- Upstream improvements into `rs-vaults` (blocking sync bridge, zeroizing redaction adapters, feature-gated cloud providers).
+### Milestone 3 — Secrets & Vaults (`submodules/rs-vaults` + `vael:vaults`) — **Complete**
+- Add `submodules/rs-vaults` and `crates/vaelhearth-vaults` (`age-json` and `age-sqlite` backends).
+- Support `nv://` secret references inside `env:` and task/job scopes, with automatic redaction across `inspect`, diagnostics, and captured output.
+- Implement `vael:vaults` JS API (`get`, `getMany`, `set`, `remove`, `list`, `vaults`) and `vh vault {list,status,keys,get,set,remove}` commands (masked by default unless `--reveal`).
+- Upstream improvements into `rs-vaults` (`Registry::contains`, `vault_names`, `get_many_uris`).
 
-### Milestone 4 — Shell Activation, Config, Workspaces & `.vaelenv.ts` Caching
-- Implement `vh shell activate <bash|zsh|fish|powershell|nushell>` via `neotales-env` reversible shell diffs.
-- Implement `vh config {list,get,set,unset}` for user/project config management.
-- Implement multi-project `workspace:` support + `vh workspace list` (`workspace-list-v1.schema.json`).
-- Implement content-addressed `.vaelenv.ts` declarative caching (`$VAELHEARTH_CACHE_HOME/eval/`) and `vh export --format yaml|json|toml|dotenv` + `vh cache {status,clear}`.
+### Milestone 4 — Shell Activation, Config, Workspaces & `.vaelenv.ts` Caching — **Complete**
+- Implement `vh shell activate <bash|zsh|fish|powershell|nushell>` (`--deactivate` reversible shell diffs) via `neotales-env`.
+- Implement `vh config {list,get,set,unset}` for global and project TOML config management.
+- Implement multi-project `workspace:` glob expansion + `vh workspace list` (`workspace-list-v1.schema.json`).
+- Implement content-addressed `.vaelenv.ts` declarative caching (`$VAELHEARTH_CACHE_HOME/eval/`), `vh export --kind yaml|json|toml|dotenv`, `vh cache {status,clear}`, and `eng/{check-submodules,validate}.sh` gates.
 
 ### Milestone 5 — Trust Policy, Inventory + SSH Bridge, & Remote Modules
 - Implement machine-owned trust store (`vh trust {status,add,remove}`) and capability enforcement (`network`, `fs-write`, `tool-install`, `vault-read`, `ssh-connect`, `remote-exec`).
