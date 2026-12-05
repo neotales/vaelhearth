@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod tools_cmd;
+mod vaults_cmd;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -25,6 +26,8 @@ use vaelhearth_runtime::{
     inspect_project, load_project, resolve_environment, validate_project,
 };
 use vaelhearth_tools::{ToolBridgeImpl, ToolManager};
+use vaelhearth_vaults::{VaultBridgeImpl, VaultManager};
+use vaults_cmd::{VaultCommands, handle_vault_cmd};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
 pub enum OutputFormat {
@@ -115,6 +118,11 @@ enum Commands {
     },
     /// Install and activate a tool imperatively (shortcut for `vh tool use`)
     Use(ToolUseArgs),
+    /// Manage encrypted project vaults and secrets
+    Vault {
+        #[command(subcommand)]
+        sub: VaultCommands,
+    },
     /// Inspect project contexts
     Context {
         #[command(subcommand)]
@@ -299,13 +307,15 @@ fn dispatch(cli: Cli, cancellation: &TaskCancellation) -> Result<i32, Diagnostic
             let redactor = SecretRedactor::new();
             let tool_mgr = ToolManager::new(&loaded.discovered.root, None);
             let tool_bins = tool_mgr.activated_bin_dirs(&loaded.project);
+            let vault_mgr = VaultManager::from_project(&loaded.discovered.root, &loaded.project)?;
+            let resolver = |uri: &str| vault_mgr.get_uri(uri, &redactor);
             let report = inspect_project(
                 &loaded.project,
                 &loaded.discovered.root,
                 &active_ctx,
                 &tool_bins,
                 &redactor,
-                None,
+                Some(&resolver),
             )?;
             if cli.format == OutputFormat::Json {
                 println!(
@@ -335,6 +345,8 @@ fn dispatch(cli: Cli, cancellation: &TaskCancellation) -> Result<i32, Diagnostic
             let redactor = SecretRedactor::new();
             let tool_mgr = ToolManager::new(&loaded.discovered.root, None);
             let tool_bins = tool_mgr.activated_bin_dirs(&loaded.project);
+            let vault_mgr = VaultManager::from_project(&loaded.discovered.root, &loaded.project)?;
+            let secret_fn = |uri: &str| vault_mgr.get_uri(uri, &redactor);
             let resolved = resolve_environment(
                 &loaded.project,
                 &loaded.discovered.root,
@@ -346,7 +358,7 @@ fn dispatch(cli: Cli, cancellation: &TaskCancellation) -> Result<i32, Diagnostic
                 &overrides,
                 &tool_bins,
                 &redactor,
-                None,
+                Some(&secret_fn),
             )?;
             execute_ad_hoc(&args.argv, &cwd, &resolved.values)
         }
@@ -518,6 +530,16 @@ fn dispatch(cli: Cli, cancellation: &TaskCancellation) -> Result<i32, Diagnostic
                     let tool_bins = tool_mgr.activated_bin_dirs(&loaded.project);
                     let tool_bridge =
                         ToolBridgeImpl::new(tool_mgr, loaded.project.clone(), policy.clone());
+                    let vault_mgr = Arc::new(VaultManager::from_project(
+                        &loaded.discovered.root,
+                        &loaded.project,
+                    )?);
+                    let resolver = |uri: &str| vault_mgr.get_uri(uri, &redactor);
+                    let vault_bridge = VaultBridgeImpl::new(
+                        Arc::clone(&vault_mgr),
+                        redactor.clone(),
+                        policy.clone(),
+                    );
                     let exec_opts = ExecutionOptions {
                         project_root: &loaded.discovered.root,
                         entry_path: &loaded.discovered.entry,
@@ -532,8 +554,8 @@ fn dispatch(cli: Cli, cancellation: &TaskCancellation) -> Result<i32, Diagnostic
                         passthrough_args: &args.args,
                         tool_bin_dirs: &tool_bins,
                         tool_bridge: Some(tool_bridge),
-                        vault_bridge: None,
-                        secret_resolver: None,
+                        vault_bridge: Some(vault_bridge),
+                        secret_resolver: Some(&resolver),
                         stdout: None,
                         stderr: None,
                     };
@@ -567,6 +589,14 @@ fn dispatch(cli: Cli, cancellation: &TaskCancellation) -> Result<i32, Diagnostic
             !cli.no_cache,
             cli.format,
             &args,
+        ),
+        Commands::Vault { sub } => handle_vault_cmd(
+            cli.project.as_deref(),
+            &cwd,
+            &active_ctx,
+            !cli.no_cache,
+            cli.format,
+            sub,
         ),
         Commands::Context { sub } => {
             let loaded = load_project(
@@ -673,6 +703,13 @@ fn run_task_cmd(
     let tool_mgr = ToolManager::new(&loaded.discovered.root, None);
     let tool_bins = tool_mgr.activated_bin_dirs(&loaded.project);
     let tool_bridge = ToolBridgeImpl::new(tool_mgr, loaded.project.clone(), policy.clone());
+    let vault_mgr = Arc::new(VaultManager::from_project(
+        &loaded.discovered.root,
+        &loaded.project,
+    )?);
+    let resolver = |uri: &str| vault_mgr.get_uri(uri, &redactor);
+    let vault_bridge =
+        VaultBridgeImpl::new(Arc::clone(&vault_mgr), redactor.clone(), policy.clone());
     let exec_opts = ExecutionOptions {
         project_root: &loaded.discovered.root,
         entry_path: &loaded.discovered.entry,
@@ -687,8 +724,8 @@ fn run_task_cmd(
         passthrough_args: &args.args,
         tool_bin_dirs: &tool_bins,
         tool_bridge: Some(tool_bridge),
-        vault_bridge: None,
-        secret_resolver: None,
+        vault_bridge: Some(vault_bridge),
+        secret_resolver: Some(&resolver),
         stdout: None,
         stderr: None,
     };

@@ -8,6 +8,7 @@ members = [
     "crates/vaelhearth-js",
     "crates/vaelhearth-runtime",
     "crates/vaelhearth-tools",
+    "crates/vaelhearth-vaults",
 ]
 exclude = ["submodules/rs-ospm", "submodules/rs-vaults"]
 
@@ -26,7 +27,9 @@ vaelhearth-config = { path = "crates/vaelhearth-config" }
 vaelhearth-js = { path = "crates/vaelhearth-js" }
 vaelhearth-runtime = { path = "crates/vaelhearth-runtime" }
 vaelhearth-tools = { path = "crates/vaelhearth-tools" }
+vaelhearth-vaults = { path = "crates/vaelhearth-vaults" }
 
+neotales-age = "=0.0.0-alpha.4"
 neotales-args = "=0.0.0-alpha.1"
 neotales-dotenv = "=0.0.0-alpha.1"
 neotales-env = "=0.0.0-alpha.1"
@@ -35,6 +38,10 @@ neotales-exec-script = "=0.0.0-alpha.2"
 neotales-run-script = "=0.0.0-alpha.2"
 neotales-ospm-archive = { path = "submodules/rs-ospm/archive" }
 neotales-ospm-release = { path = "submodules/rs-ospm/release" }
+neotales-vaults-core = { path = "submodules/rs-vaults/core" }
+neotales-vaults = { path = "submodules/rs-vaults/vaults" }
+neotales-vaults-age-json = { path = "submodules/rs-vaults/age-json" }
+neotales-vaults-age-sqlite = { path = "submodules/rs-vaults/age-sqlite" }
 
 vaeljs-builtins = { version = "=0.0.0-alpha.4", features = ["ansi", "assert", "chars", "console", "fmt", "os", "path", "slices", "strings", "uuid"] }
 vaeljs-module-policy = { version = "=0.0.0-alpha.4", features = ["typescript"] }

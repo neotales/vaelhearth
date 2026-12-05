@@ -2,3 +2,7 @@
 	path = submodules/rs-ospm
 	url = git@github.com:neotales/rs-ospm.git
 	branch = dev
+[submodule "submodules/rs-vaults"]
+	path = submodules/rs-vaults
+	url = git@github.com:neotales/rs-vaults.git
+	branch = dev
