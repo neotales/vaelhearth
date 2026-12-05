@@ -1,0 +1,4 @@
+# Portable multi-tool .vaelenv manifest
+APP_ENV=development
+HOST=localhost
+PORT=8080

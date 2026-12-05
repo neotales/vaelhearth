@@ -1,0 +1,47 @@
+format_version: 1
+
+env:
+  APP_ENV: development
+  HOST: localhost
+  PORT: "8080"
+  APP_URL: https://$HOST:$PORT
+
+dotenv:
+  - path: .env
+    required: false
+
+path:
+  - prepend: bin
+
+tools:
+  - id: ripgrep
+    version: "14.1.0"
+    binaries: [rg]
+
+tasks:
+  mine:
+    description: Scripted SSH check via embedded vaeljs
+    use: vaeljs
+    run: |
+      import { client } from "vael:ssh";
+      import { get } from "vael:vaults";
+
+      const key = get("nv://local/ssh/deploy-key");
+      using conn = client({
+        host: "127.0.0.1",
+        port: 2222,
+        username: "deploy",
+        knownHosts: "[127.0.0.1]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...",
+        privateKey: key,
+      });
+      const out = conn.execSync("uname -a");
+      console.log(out.stdoutText().trim());
+
+jobs:
+  verify:
+    description: Ordered verification steps
+    steps:
+      - mine
+      - name: summary
+        uses: exec
+        run: echo done
