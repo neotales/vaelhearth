@@ -1,0 +1,30 @@
+[package]
+name = "vhearth"
+description = "Portable dev envs, DAG tasks/jobs, tools, vaults, inventory SSH, and schedules with embedded VaelJS"
+homepage = "https://github.com/neotales/vaelhearth"
+repository = "https://github.com/neotales/vaelhearth"
+license = "MIT"
+binaries = ["vhearth", "vh"]
+
+[source]
+kind = "github-release"
+repo = "neotales/vaelhearth"
+checksums = "SHA256SUMS"
+
+[targets.x86_64-unknown-linux-gnu]
+archive = "vhearth-{version}-x86_64-unknown-linux-gnu.tar.gz"
+
+[targets.aarch64-unknown-linux-gnu]
+archive = "vhearth-{version}-aarch64-unknown-linux-gnu.tar.gz"
+
+[targets.x86_64-apple-darwin]
+archive = "vhearth-{version}-x86_64-apple-darwin.tar.gz"
+
+[targets.aarch64-apple-darwin]
+archive = "vhearth-{version}-aarch64-apple-darwin.tar.gz"
+
+[targets.x86_64-pc-windows-msvc]
+archive = "vhearth-{version}-x86_64-pc-windows-msvc.zip"
+
+[targets.aarch64-pc-windows-msvc]
+archive = "vhearth-{version}-aarch64-pc-windows-msvc.zip"

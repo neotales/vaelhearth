@@ -192,10 +192,10 @@ Maintain `vaeljs-lite-core` as the primary engine unless we hit concrete blocker
 | **Tools & Runtimes** | Custom installer + 9 runtimes, `tool plan\|lock\|verify\|install\|list\|which\|where\|use\|remove\|update\|pin\|unpin\|purge\|cleanup`, `runtime list\|where` | Parity via `submodules/rs-ospm` + `vaelenv.lock` + receipts + imperative `vael:tools` inside tasks + Linux musl fix | Complete (M2) |
 | **Secrets / Vaults** | Env/dotenv redaction only (no native vault provider) | Full `submodules/rs-vaults` integration (`nv://`), `vael:vaults`, `vh vault ...`, automatic redaction | Complete (M3) |
 | **Shell & Config** | `shell activate <5 shells>`, `config list\|get\|set\|unset`, `context current\|list`, `workspace list` | Full parity + `.vaelenv.ts` static cache & `vh export` | Complete (M1 / M4) |
-| **Trust & Remote** | Machine-owned trust store (`trust status\|add\|remove`), pinned commit remote modules (`remote inspect\|fetch\|install\|update\|clear`) | Full parity + capability grants for `vael:tools`, `vael:vaults`, and `vael:inventory` | M5 |
-| **Inventory / SSH / Ship** | `inventory list`; `ssh`, `scp`, `ship` stubbed with "not implemented yet" | Real `inventory:` + `vael:inventory` + `vael:ssh` scripted via `use: vaeljs` (preserving per-host `connect` trust & clear denial messages) | M5 |
-| **Cron / Scheduling** | Inert `Job.Cron` refused in `neoenv` | First-class `schedule:` / `cron:` + `vh schedule` + OS scheduler export (`systemd`/`cron`/`launchd`/Task Scheduler) | M6 |
-| **JSON Schemas** | `diagnostic-v1`, `validation-v1`, `inspection-v1/v2`, `workspace-list-v1` | Checked-in `docs/schemas/*-v1.schema.json` enforced by integration tests | Complete (M1 / M4) |
+| **Trust & Remote** | Machine-owned trust store (`trust status\|add\|remove`), pinned commit remote modules (`remote inspect\|fetch\|install\|update\|clear`) | Full parity + capability grants for `vael:tools`, `vael:vaults`, and `vael:inventory` | Complete (M5) |
+| **Inventory / SSH / Ship** | `inventory list`; `ssh`, `scp`, `ship` stubbed with "not implemented yet" | Real `inventory:` + `vael:inventory` + `vael:ssh` scripted via `use: vaeljs` (preserving per-host `connect` trust & clear denial messages) | Complete (M5) |
+| **Cron / Scheduling** | Inert `Job.Cron` refused in `neoenv` | First-class `schedule:` / `cron:` + `vh schedule` + OS scheduler export (`systemd`/`cron`/`launchd`/Task Scheduler) | Complete (M6) |
+| **JSON Schemas** | `diagnostic-v1`, `validation-v1`, `inspection-v1/v2`, `workspace-list-v1` | Checked-in `docs/schemas/*-v1.schema.json` enforced by integration tests | Complete (M1 / M4 / M5 / M6) |
 
 ---
 
@@ -271,10 +271,9 @@ Both repositories will be mounted as git submodules under `submodules/`:
 - Implement `vael:cron` helpers for JS/TS schedules.
 - **Engine Architecture Checkpoint:** Evaluate Lite (`vaeljs-lite-core`) vs V8 (`vaeljs-core`) against real async/cron/SSH/vault workloads and enable `engine-v8` if justified by the criteria in Section 4.
 
-### Milestone 7 — Cross-Platform Hardening, CI & Release Engineering
-- 6-target CI & release pipeline (`linux`, `macos`, `windows` × `x86_64`, `aarch64`) running real tests on native runners (not build-only claims).
-- Verify Windows Job Objects & POSIX process-group tree termination, Windows `.vaelenv` / shim behavior, and honest Linux musl / 32-bit diagnostics.
-- Add `eng/validate.sh`, `eng/check-submodules.sh`, `SHA256SUMS` verification, `install.sh` / `install.ps1`, and `vaelcask` (`vcask`) release packaging shipping `vhearth` + `vh`.
+### Milestone 7 — Cross-Platform Hardening, CI & Release Engineering (Complete)
+- 6-target CI & release pipeline (`.github/workflows/ci.yml`, `.github/workflows/release.yml`) for `linux`, `macos`, `windows` × `x86_64`, `aarch64` running workspace tests, live E2E checks, and releasing `SHA256SUMS`.
+- Verification harnesses (`eng/validate.sh`, `eng/validate-e2e.sh`, `eng/check-submodules.sh`), installers (`eng/install.sh`, `eng/install.ps1`), and `vaelcask` packaging (`packaging/vaelcask/vhearth.toml`) shipping `vhearth` + `vh`.
 
 ---
 

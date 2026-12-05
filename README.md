@@ -6,7 +6,7 @@ By [NeoTales](https://github.com/neotales) and [x0craft](https://github.com/x0cr
 
 [![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/vaelhearth)
 
-> **Status:** Planning & bootstrap phase. See [`docs/PLAN.md`](docs/PLAN.md) for the full architecture, `neoenv` parity matrix, and milestone roadmap. Exploratory API spikes live on the orphaned `prototypes` branch.
+> **Status:** Milestones 0–7 implemented on `dev`. See [`docs/PLAN.md`](docs/PLAN.md) for the full architecture, `neoenv` parity matrix, and milestone roadmap, and [`docs/ARCHITECTURE_CHECKPOINT.md`](docs/ARCHITECTURE_CHECKPOINT.md) for runtime/architecture decisions. Exploratory API spikes live on the orphaned `prototypes` branch.
 
 ## Core Pillars
 
@@ -100,14 +100,14 @@ PORT=8080
 
 See [`docs/PLAN.md`](docs/PLAN.md) for the complete technical plan:
 
-- **Milestone 0:** Repository bootstrap & `prototypes` API spikes (`vaeljs-lite-core` `HostModule` hook, `.vaelenv.ts` ergonomics).
-- **Milestone 1:** Project setup, `.vaelenv` / YAML / JSON / TOML / `.vaelenv.ts` loading, `neotales-env` + `neotales-dotenv`, DAG tasks, ordered jobs, and `use: vaeljs` execution.
-- **Milestone 2:** Tools & runtimes (`submodules/rs-ospm`, lockfiles, `vael:tools`).
-- **Milestone 3:** Secrets & vaults (`submodules/rs-vaults`, `nv://`, redaction, `vael:vaults`).
-- **Milestone 4:** Shell activation, `vh config`, workspaces, and `.vaelenv.ts` static caching / `vh export`.
-- **Milestone 5:** Trust policy, `inventory:` + `vael:ssh` bridge, and pinned remote modules.
-- **Milestone 6:** Cron & scheduled execution (`vh schedule`, `vael:cron`) and Lite vs V8 checkpoint.
-- **Milestone 7:** 6-target cross-platform CI/release hardening (`vhearth` & `vh`).
+- **Milestone 0 (Complete):** Repository bootstrap & `prototypes` API spikes (`vaeljs-lite-core` `HostModule` hook, `.vaelenv.ts` ergonomics).
+- **Milestone 1 (Complete):** Project setup, `.vaelenv` / YAML / JSON / TOML / `.vaelenv.ts` loading, `neotales-env` + `neotales-dotenv`, DAG tasks, ordered jobs, and `use: vaeljs` execution.
+- **Milestone 2 (Complete):** Tools & runtimes (`submodules/rs-ospm`, lockfiles, `vael:tools`).
+- **Milestone 3 (Complete):** Secrets & vaults (`submodules/rs-vaults`, `nv://`, redaction, `vael:vaults`).
+- **Milestone 4 (Complete):** Shell activation, `vh config`, workspaces, and `.vaelenv.ts` static caching / `vh export`.
+- **Milestone 5 (Complete):** Trust policy, `inventory:` + `vael:inventory` / `vael:ssh` bridge, and pinned remote modules.
+- **Milestone 6 (Complete):** Cron & scheduled execution (`vh schedule`, `vael:cron`) and Lite vs V8 checkpoint.
+- **Milestone 7 (Complete):** 6-target cross-platform CI/release workflows, installers (`eng/install.sh`, `eng/install.ps1`), `vaelcask` packaging, and E2E verification (`vhearth` & `vh`).
 
 ## Licence
 

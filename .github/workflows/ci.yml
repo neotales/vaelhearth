@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches: [dev, main]
+  pull_request:
+    branches: [dev, main]
+
+jobs:
+  validate:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            shell: bash
+          - name: Linux aarch64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            shell: bash
+          - name: macOS x86_64
+            os: macos-15-intel
+            target: x86_64-apple-darwin
+            shell: bash
+          - name: macOS aarch64
+            os: macos-14
+            target: aarch64-apple-darwin
+            shell: bash
+          - name: Windows x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            shell: pwsh
+          - name: Windows aarch64
+            os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            shell: pwsh
+
+    steps:
+      - name: Checkout repository and submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+          components: rustfmt, clippy
+          targets: ${{ matrix.target }}
+
+      - name: Verify submodules clean (POSIX)
+        if: matrix.shell == 'bash'
+        shell: bash
+        run: ./eng/check-submodules.sh
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy with -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace test suite
+        run: cargo test --workspace
