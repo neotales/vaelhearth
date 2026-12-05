@@ -1,0 +1,30 @@
+[package]
+name = "vaelhearth-tools"
+description = "Tool and runtime lifecycle management wrapping rs-ospm for Vaelhearth"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+vaelhearth-core.workspace = true
+vaelhearth-js.workspace = true
+vaelhearth-policy.workspace = true
+hex.workspace = true
+neotales-exec.workspace = true
+neotales-ospm-archive.workspace = true
+neotales-ospm-release.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+flate2 = "1"
+tar = "0.4"

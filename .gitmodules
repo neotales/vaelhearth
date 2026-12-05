@@ -1,0 +1,4 @@
+[submodule "submodules/rs-ospm"]
+	path = submodules/rs-ospm
+	url = git@github.com:neotales/rs-ospm.git
+	branch = dev

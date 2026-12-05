@@ -25,6 +25,7 @@ vaelhearth-core.workspace = true
 vaelhearth-js.workspace = true
 vaelhearth-policy.workspace = true
 vaelhearth-runtime.workspace = true
+vaelhearth-tools.workspace = true
 clap.workspace = true
 ctrlc.workspace = true
 indexmap.workspace = true
@@ -32,4 +33,8 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+flate2 = "1"
+hex.workspace = true
+sha2.workspace = true
+tar = "0.4"
 tempfile.workspace = true

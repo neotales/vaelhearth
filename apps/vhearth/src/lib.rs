@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+mod tools_cmd;
+
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -9,6 +11,10 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use tools_cmd::{
+    RuntimeCommands, ToolCommands, ToolUseArgs, handle_runtime_cmd, handle_tool_cmd,
+    handle_tool_use,
+};
 use vaelhearth_core::{
     DEFAULT_CONTEXT, Diagnostic, DiagnosticCategory, known_contexts, plan_job, plan_task,
     resolve_task_definition,
@@ -18,6 +24,7 @@ use vaelhearth_runtime::{
     ExecutionOptions, TaskCancellation, execute_ad_hoc, execute_job_plan, execute_task_plan,
     inspect_project, load_project, resolve_environment, validate_project,
 };
+use vaelhearth_tools::{ToolBridgeImpl, ToolManager};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
 pub enum OutputFormat {
@@ -96,6 +103,18 @@ enum Commands {
         #[command(subcommand)]
         sub: JobCommands,
     },
+    /// Manage project and global tools
+    Tool {
+        #[command(subcommand)]
+        sub: ToolCommands,
+    },
+    /// Inspect managed and native runtimes
+    Runtime {
+        #[command(subcommand)]
+        sub: RuntimeCommands,
+    },
+    /// Install and activate a tool imperatively (shortcut for `vh tool use`)
+    Use(ToolUseArgs),
     /// Inspect project contexts
     Context {
         #[command(subcommand)]
@@ -117,6 +136,8 @@ enum SelfCommands {
         #[arg(long = "kind", default_value = "yaml")]
         kind: InitFormat,
     },
+    /// Install and activate a tool imperatively (cannot be shadowed by a task)
+    Use(ToolUseArgs),
 }
 
 #[derive(Debug, Args)]
@@ -276,11 +297,13 @@ fn dispatch(cli: Cli, cancellation: &TaskCancellation) -> Result<i32, Diagnostic
             let explicit = path.as_deref().or(cli.project.as_deref());
             let loaded = load_project(explicit, &cwd, Some(&active_ctx), !cli.no_cache, None)?;
             let redactor = SecretRedactor::new();
+            let tool_mgr = ToolManager::new(&loaded.discovered.root, None);
+            let tool_bins = tool_mgr.activated_bin_dirs(&loaded.project);
             let report = inspect_project(
                 &loaded.project,
                 &loaded.discovered.root,
                 &active_ctx,
-                &[],
+                &tool_bins,
                 &redactor,
                 None,
             )?;
@@ -310,6 +333,8 @@ fn dispatch(cli: Cli, cancellation: &TaskCancellation) -> Result<i32, Diagnostic
             )?;
             let overrides = parse_kv_pairs(&args.env, "--env")?;
             let redactor = SecretRedactor::new();
+            let tool_mgr = ToolManager::new(&loaded.discovered.root, None);
+            let tool_bins = tool_mgr.activated_bin_dirs(&loaded.project);
             let resolved = resolve_environment(
                 &loaded.project,
                 &loaded.discovered.root,
@@ -319,7 +344,7 @@ fn dispatch(cli: Cli, cancellation: &TaskCancellation) -> Result<i32, Diagnostic
                 &indexmap::IndexMap::new(),
                 &args.dotenv,
                 &overrides,
-                &[],
+                &tool_bins,
                 &redactor,
                 None,
             )?;
@@ -489,6 +514,10 @@ fn dispatch(cli: Cli, cancellation: &TaskCancellation) -> Result<i32, Diagnostic
                     let plan = plan_job(&loaded.project, &args.name, &active_ctx)?;
                     let redactor = SecretRedactor::new();
                     let policy = CapabilityPolicy::AllowAll;
+                    let tool_mgr = ToolManager::new(&loaded.discovered.root, None);
+                    let tool_bins = tool_mgr.activated_bin_dirs(&loaded.project);
+                    let tool_bridge =
+                        ToolBridgeImpl::new(tool_mgr, loaded.project.clone(), policy.clone());
                     let exec_opts = ExecutionOptions {
                         project_root: &loaded.discovered.root,
                         entry_path: &loaded.discovered.entry,
@@ -501,8 +530,8 @@ fn dispatch(cli: Cli, cancellation: &TaskCancellation) -> Result<i32, Diagnostic
                         cli_overrides: &overrides,
                         inputs: &inputs,
                         passthrough_args: &args.args,
-                        tool_bin_dirs: &[],
-                        tool_bridge: None,
+                        tool_bin_dirs: &tool_bins,
+                        tool_bridge: Some(tool_bridge),
                         vault_bridge: None,
                         secret_resolver: None,
                         stdout: None,
@@ -519,6 +548,26 @@ fn dispatch(cli: Cli, cancellation: &TaskCancellation) -> Result<i32, Diagnostic
                 }
             }
         }
+        Commands::Tool { sub } => handle_tool_cmd(
+            cli.project.as_deref(),
+            &cwd,
+            &active_ctx,
+            !cli.no_cache,
+            cli.format,
+            sub,
+        ),
+        Commands::Runtime { sub } => handle_runtime_cmd(&cwd, cli.format, sub),
+        Commands::Use(args)
+        | Commands::SelfCmd {
+            sub: SelfCommands::Use(args),
+        } => handle_tool_use(
+            cli.project.as_deref(),
+            &cwd,
+            &active_ctx,
+            !cli.no_cache,
+            cli.format,
+            &args,
+        ),
         Commands::Context { sub } => {
             let loaded = load_project(
                 cli.project.as_deref(),
@@ -621,6 +670,9 @@ fn run_task_cmd(
     let plan = plan_task(&loaded.project, &args.name, active_ctx)?;
     let redactor = SecretRedactor::new();
     let policy = CapabilityPolicy::AllowAll;
+    let tool_mgr = ToolManager::new(&loaded.discovered.root, None);
+    let tool_bins = tool_mgr.activated_bin_dirs(&loaded.project);
+    let tool_bridge = ToolBridgeImpl::new(tool_mgr, loaded.project.clone(), policy.clone());
     let exec_opts = ExecutionOptions {
         project_root: &loaded.discovered.root,
         entry_path: &loaded.discovered.entry,
@@ -633,8 +685,8 @@ fn run_task_cmd(
         cli_overrides: &overrides,
         inputs: &inputs,
         passthrough_args: &args.args,
-        tool_bin_dirs: &[],
-        tool_bridge: None,
+        tool_bin_dirs: &tool_bins,
+        tool_bridge: Some(tool_bridge),
         vault_bridge: None,
         secret_resolver: None,
         stdout: None,
