@@ -958,30 +958,11 @@ fn run_action(
         return Ok(wait_status_to_outcome(wait, program));
     }
 
-    if runner_kind.eq_ignore_ascii_case("portable") {
-        let mut runner = neotales_exec_script::Runner::new()
-            .current_dir(cwd)
-            .env_clear()
-            .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
-            .fail_fast(true);
-        for a in extra_args.iter().chain(opts.passthrough_args.iter()) {
-            runner = runner.arg(a);
-        }
-        let output = runner.run(script).map_err(|err| {
-            Diagnostic::new(
-                DiagnosticCategory::Runtime,
-                "VH612",
-                format!("portable script failed for {name:?}: {err}"),
-            )
-        })?;
-        let code = output.code;
-        return Ok(ActionOutcome {
-            code,
-            timed_out: false,
-            cancelled: false,
-            outputs: BTreeMap::new(),
-            message: (code != 0).then(|| format!("portable script exited with status {code}")),
-        });
+    if matches!(
+        runner_kind.to_ascii_lowercase().as_str(),
+        "portable" | "shell" | "vrun" | "exec-script"
+    ) {
+        return run_portable_script(name, script, extra_args, cwd, env, all_outputs, opts);
     }
 
     // Explicit script runtime via neotales-run-script.
@@ -990,35 +971,175 @@ fn run_action(
         .chain(opts.passthrough_args.iter())
         .map(String::as_str)
         .collect();
-    let mut cmd = match runner_kind.to_ascii_lowercase().as_str() {
-        "bash" => neotales_run_script::bash::script(script, arg_refs),
-        "sh" => neotales_run_script::sh::script(script, arg_refs),
-        "zsh" => neotales_run_script::zsh::script(script, arg_refs),
-        "python" | "python3" => neotales_run_script::python::script(script, arg_refs),
-        "pwsh" => neotales_run_script::pwsh::script(script, arg_refs),
-        "powershell" => neotales_run_script::powershell::script(script, arg_refs),
-        "node" => neotales_run_script::node::script(script, arg_refs),
-        "deno" => neotales_run_script::deno::script(script, arg_refs),
-        "bun" => neotales_run_script::bun::script(script, arg_refs),
-        "ruby" => neotales_run_script::ruby::script(script, arg_refs),
-        "go" | "golang" => neotales_run_script::golang::script(script, arg_refs)
-            .map_err(|e| Diagnostic::new(DiagnosticCategory::Runtime, "VH613", e.to_string()))?,
-        other => {
-            return Err(Diagnostic::new(
-                DiagnosticCategory::Validation,
-                "VH311",
-                format!(
-                    "unknown task runner {other:?}; expected exec, portable, vaeljs, or a supported script runtime"
-                ),
-            ));
-        }
-    };
+    let mut cmd = build_run_script_command(runner_kind, script, arg_refs)?;
     cmd = cmd.current_dir(cwd).env_clear();
     for (k, v) in env {
         cmd = cmd.env(k, v);
     }
     let wait = spawn_and_wait(cmd, timeout_secs, opts.cancellation, runner_kind)?;
     Ok(wait_status_to_outcome(wait, runner_kind))
+}
+
+fn run_portable_script(
+    name: &str,
+    script: &str,
+    extra_args: &[String],
+    cwd: &Path,
+    env: &IndexMap<String, String>,
+    all_outputs: &BTreeMap<String, BTreeMap<String, String>>,
+    opts: &ExecutionOptions<'_>,
+) -> Result<ActionOutcome, Diagnostic> {
+    use neotales_exec_script::Value as TemplateValue;
+
+    let inputs_map: BTreeMap<String, TemplateValue> = opts
+        .inputs
+        .iter()
+        .map(|(k, v)| (k.clone(), TemplateValue::String(v.clone())))
+        .collect();
+    let outputs_map: BTreeMap<String, TemplateValue> = all_outputs
+        .iter()
+        .map(|(task, pairs)| {
+            let inner: BTreeMap<String, TemplateValue> = pairs
+                .iter()
+                .map(|(k, v)| (k.clone(), TemplateValue::String(v.clone())))
+                .collect();
+            (task.clone(), TemplateValue::Map(inner))
+        })
+        .collect();
+
+    let mut runner = neotales_exec_script::Runner::new()
+        .current_dir(cwd)
+        .env_clear()
+        .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .data("context", TemplateValue::String(opts.context.to_owned()))
+        .data("inputs", TemplateValue::Map(inputs_map))
+        .data("outputs", TemplateValue::Map(outputs_map))
+        .fail_fast(true);
+    for a in extra_args.iter().chain(opts.passthrough_args.iter()) {
+        runner = runner.arg(a);
+    }
+
+    let capture = opts.stdout.is_some() || opts.stderr.is_some();
+    let output = if runner.is_script_file(script) {
+        let trimmed = script.trim();
+        let trimmed_path = Path::new(trimmed);
+        let script_path = if trimmed_path.is_absolute() {
+            trimmed_path.to_path_buf()
+        } else {
+            let cwd_candidate = cwd.join(trimmed_path);
+            if cwd_candidate.is_file() {
+                cwd_candidate
+            } else {
+                let root_candidate = opts.project_root.join(trimmed_path);
+                if root_candidate.is_file() {
+                    root_candidate
+                } else {
+                    cwd_candidate
+                }
+            }
+        };
+        if capture {
+            runner.output_file(script_path)
+        } else {
+            runner.run_file(script_path)
+        }
+    } else if capture {
+        runner.output(script)
+    } else {
+        runner.run(script)
+    }
+    .map_err(|err| {
+        Diagnostic::new(
+            DiagnosticCategory::Runtime,
+            "VH612",
+            format!("portable script failed for {name:?}: {err}"),
+        )
+    })?;
+
+    if capture {
+        write_redacted_stream(opts.stdout.as_ref(), &output.stdout, opts.redactor);
+        write_redacted_stream(opts.stderr.as_ref(), &output.stderr, opts.redactor);
+    }
+
+    let code = output.code;
+    Ok(ActionOutcome {
+        code,
+        timed_out: false,
+        cancelled: false,
+        outputs: BTreeMap::new(),
+        message: (code != 0).then(|| format!("portable script exited with status {code}")),
+    })
+}
+
+fn write_redacted_stream(
+    sink: Option<&vaelhearth_js::host::StreamSink>,
+    bytes: &[u8],
+    redactor: &SecretRedactor,
+) {
+    let Some(sink) = sink else {
+        return;
+    };
+    if bytes.is_empty() {
+        return;
+    }
+    let redacted = redactor.redact_text(&String::from_utf8_lossy(bytes));
+    if let Ok(mut guard) = sink.lock() {
+        let _ = guard.write_all(redacted.as_bytes());
+        let _ = guard.flush();
+    }
+}
+
+fn build_run_script_command(
+    runner_kind: &str,
+    script: &str,
+    arg_refs: Vec<&str>,
+) -> Result<neotales_exec::Command, Diagnostic> {
+    let map_io =
+        |e: std::io::Error| Diagnostic::new(DiagnosticCategory::Runtime, "VH613", e.to_string());
+    let cmd = match runner_kind.to_ascii_lowercase().as_str() {
+        "awk" => neotales_run_script::awk::script(script, arg_refs),
+        "bash" => neotales_run_script::bash::script(script, arg_refs),
+        "brush" => neotales_run_script::brush::script(script, arg_refs),
+        "bun" => neotales_run_script::bun::script(script, arg_refs),
+        "cmd" => neotales_run_script::cmd::script(script, arg_refs),
+        "deno" => neotales_run_script::deno::script(script, arg_refs),
+        "elixir" => neotales_run_script::elixir::script(script, arg_refs),
+        "groovy" => neotales_run_script::groovy::script(script, arg_refs),
+        "julia" => neotales_run_script::julia::script(script, arg_refs),
+        "lua" => neotales_run_script::lua::script(script, arg_refs),
+        "node" => neotales_run_script::node::script(script, arg_refs),
+        "perl" => neotales_run_script::perl::script(script, arg_refs),
+        "powershell" => neotales_run_script::powershell::script(script, arg_refs),
+        "pwsh" => neotales_run_script::pwsh::script(script, arg_refs),
+        "python" | "python3" => neotales_run_script::python::script(script, arg_refs),
+        "racket" => neotales_run_script::racket::script(script, arg_refs),
+        "ruby" => neotales_run_script::ruby::script(script, arg_refs),
+        "sh" => neotales_run_script::sh::script(script, arg_refs),
+        "zsh" => neotales_run_script::zsh::script(script, arg_refs),
+        "dart" => neotales_run_script::dart::script(script, arg_refs).map_err(map_io)?,
+        "dotnet" | "csharp" => {
+            neotales_run_script::dotnet::script(script, arg_refs).map_err(map_io)?
+        }
+        "fish" => neotales_run_script::fish::script(script, arg_refs).map_err(map_io)?,
+        "go" | "golang" => neotales_run_script::golang::script(script, arg_refs).map_err(map_io)?,
+        "nu" | "nushell" => {
+            neotales_run_script::nushell::script(script, arg_refs).map_err(map_io)?
+        }
+        "php" => neotales_run_script::php::script(script, arg_refs).map_err(map_io)?,
+        "r" => neotales_run_script::r::script(script, arg_refs).map_err(map_io)?,
+        "tcl" => neotales_run_script::tcl::script(script, arg_refs).map_err(map_io)?,
+        "uv" => neotales_run_script::uv::script(script, arg_refs).map_err(map_io)?,
+        other => {
+            return Err(Diagnostic::new(
+                DiagnosticCategory::Validation,
+                "VH311",
+                format!(
+                    "unknown task runner {other:?}; expected exec, portable (`shell`/`vrun`), vaeljs, or a supported neotales-run-script runtime"
+                ),
+            ));
+        }
+    };
+    Ok(cmd)
 }
 
 #[cfg(test)]

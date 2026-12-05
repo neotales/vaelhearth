@@ -4044,6 +4044,7 @@ name = "vaelhearth-js"
 version = "0.1.0"
 dependencies = [
  "indexmap",
+ "neotales-exec-script",
  "rquickjs",
  "serde",
  "serde_json",

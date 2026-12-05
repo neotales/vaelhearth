@@ -537,6 +537,7 @@ pub(crate) fn parse_job_object<'js>(
                     ..StepDefinition::default()
                 });
             } else if let Some(s_obj) = item.as_object() {
+                let step_id: Option<String> = s_obj.get("id").unwrap_or(None);
                 let uses = s_obj
                     .get::<_, Option<String>>("use")
                     .unwrap_or(None)
@@ -547,7 +548,9 @@ pub(crate) fn parse_job_object<'js>(
                 if let Some(val) = run_val {
                     if let Some(func) = val.as_function() {
                         js_handler = true;
-                        let step_key = format!("{job_name}:step:{}", idx + 1);
+                        let step_key = step_id
+                            .clone()
+                            .unwrap_or_else(|| format!("{job_name}:step:{}", idx + 1));
                         let saved = Persistent::save(ctx, func.clone());
                         host.registered_step_handlers
                             .borrow_mut()
@@ -563,7 +566,7 @@ pub(crate) fn parse_job_object<'js>(
                     }
                 }
                 steps.push(StepDefinition {
-                    id: s_obj.get("id").unwrap_or(None),
+                    id: step_id,
                     name: s_obj.get("name").unwrap_or(None),
                     task: s_obj.get("task").unwrap_or(None),
                     run: run_str,

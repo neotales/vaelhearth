@@ -353,27 +353,30 @@ where
     })?;
 
     ctx.with(|ctx| -> std::result::Result<(), Diagnostic> {
-        install_runtime_globals(&ctx, &host, &registry)
-            .catch(&ctx)
-            .map_err(|e| {
+        let res: std::result::Result<(), Diagnostic> = (|| {
+            install_runtime_globals(&ctx, &host, &registry)
+                .catch(&ctx)
+                .map_err(|e| {
+                    Diagnostic::new(
+                        DiagnosticCategory::Runtime,
+                        "VH600",
+                        format!("failed to install VaelJS globals: {e}"),
+                    )
+                })?;
+            f(&ctx, &host)?;
+            ctx.drain_jobs().map_err(|e| {
                 Diagnostic::new(
                     DiagnosticCategory::Runtime,
-                    "VH600",
-                    format!("failed to install VaelJS globals: {e}"),
+                    "VH608",
+                    format!("unhandled JS job error: {e}"),
                 )
             })?;
-        f(&ctx, &host)?;
-        ctx.drain_jobs().map_err(|e| {
-            Diagnostic::new(
-                DiagnosticCategory::Runtime,
-                "VH608",
-                format!("unhandled JS job error: {e}"),
-            )
-        })?;
-        // Clear persistent roots before dropping runtime.
+            Ok(())
+        })();
+        // Clear persistent roots before dropping runtime, even when `f` returns an error.
         host.registered_task_handlers.borrow_mut().clear();
         host.registered_step_handlers.borrow_mut().clear();
-        Ok(())
+        res
     })?;
 
     let out = JsRunOutput {

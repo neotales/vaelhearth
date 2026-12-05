@@ -205,20 +205,203 @@ fn write_docker_ssh_manifest(dir: &Path, port: u16, container_name: &str) {
     std::fs::write(dir.join("vaelenv.yaml"), yaml).unwrap();
 }
 
+const TS_MANIFEST_TEMPLATE: &str = r#"import { defineEnv } from "vael:hearth";
+import { task, job } from "vael:tasks";
+import { client } from "vael:inventory";
+import { readTextFile, writeTextFile } from "vael:fs";
+
+defineEnv({
+  env: {
+    VH_SSH_PORT: "__PORT__",
+    VH_CONTAINER: "__CONTAINER__",
+  },
+  inventory: {
+    hosts: {
+      sandbox: {
+        host: "127.0.0.1",
+        port: __PORT__,
+        username: "tester",
+        privateKey: "keys/client_ed25519",
+        knownHosts: "keys/known_hosts",
+      },
+    },
+  },
+});
+
+task("keygen", {
+  use: "bash",
+  cwd: "keys",
+  run: `set -euo pipefail
+rm -f ssh_host_ed25519_key ssh_host_ed25519_key.pub client_ed25519 client_ed25519.pub authorized_keys known_hosts sshd_config
+ssh-keygen -t ed25519 -N "" -f ssh_host_ed25519_key -q
+ssh-keygen -t ed25519 -N "" -f client_ed25519 -q
+cp client_ed25519.pub authorized_keys
+awk -v p="$VH_SSH_PORT" '{print "[127.0.0.1]:" p " " $1 " " $2}' ssh_host_ed25519_key.pub > known_hosts
+printf '%s\\n' 'Port 22' 'ListenAddress 0.0.0.0' 'HostKey /etc/ssh-e2e/ssh_host_ed25519_key' 'AuthorizedKeysFile /etc/ssh-e2e/authorized_keys' 'StrictModes no' 'PasswordAuthentication no' 'PubkeyAuthentication yes' 'Subsystem sftp internal-sftp' 'AllowUsers tester' > sshd_config
+chmod 600 ssh_host_ed25519_key client_ed25519 authorized_keys
+chmod 644 known_hosts sshd_config ssh_host_ed25519_key.pub client_ed25519.pub`,
+});
+
+task("docker_up", {
+  use: "bash",
+  run: `set -euo pipefail
+docker rm -f "$VH_CONTAINER" >/dev/null 2>&1 || true
+docker run -d --rm --name "$VH_CONTAINER" -p "127.0.0.1:\${VH_SSH_PORT}:22" -v "\${PWD}/keys:/etc/ssh-e2e:ro" __IMAGE__ >/dev/null
+python3 -c '
+import os, socket, sys, time
+port = int(os.environ["VH_SSH_PORT"])
+for _ in range(40):
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=1.0) as s:
+            s.settimeout(1.0)
+            banner = s.recv(64)
+            if banner.startswith(b"SSH-"):
+                sys.exit(0)
+    except OSError:
+        time.sleep(0.2)
+sys.exit("sshd banner timed out")
+'`,
+});
+
+task("ssh_work", {
+  run() {
+    const conn = client("sandbox");
+    writeTextFile("upload.txt", "__PAYLOAD__");
+    const cmdRes = conn.execSync("uname -s && id -un");
+    if (cmdRes.status !== 0) {
+      throw new Error(`remote exec failed: ${cmdRes.stderrText()}`);
+    }
+    conn.sftp.mkdirSync("/tmp/vh-remote/work");
+    conn.sftp.uploadSync("upload.txt", "/tmp/vh-remote/work/payload.txt");
+    const stat = conn.sftp.statSync("/tmp/vh-remote/work/payload.txt");
+    const listing = conn.sftp.readDirSync("/tmp/vh-remote/work").map((e) => e.name);
+    conn.sftp.downloadSync("/tmp/vh-remote/work/payload.txt", "downloaded.txt");
+    conn.sftp.removeSync("/tmp/vh-remote/work/payload.txt");
+    const closed = conn.closeSync();
+    const downloaded = readTextFile("downloaded.txt");
+    writeTextFile("ssh-proof.json", JSON.stringify({
+      exec_out: cmdRes.stdoutText().trim().split(/\s+/),
+      stat_size: stat.size,
+      stat_is_file: stat.isFile,
+      listing,
+      downloaded,
+      closed,
+    }));
+  },
+});
+
+task("docker_down", {
+  use: "bash",
+  if: "always",
+  run: `docker rm -f "$VH_CONTAINER" >/dev/null 2>&1 || true
+if [ -n "$(docker ps -a -q --filter "name=^\${VH_CONTAINER}$")" ]; then
+  echo "container still present: $VH_CONTAINER" >&2
+  exit 1
+fi`,
+});
+
+job("ssh_e2e", {
+  steps: [
+    { task: "keygen" },
+    { task: "docker_up" },
+    { task: "ssh_work" },
+    {
+      id: "verify_ts_step",
+      run() {
+        writeTextFile("ts-step-ran.txt", "ok");
+      },
+    },
+    { name: "cleanup_docker", task: "docker_down", if: "always" },
+  ],
+});
+"#;
+
+fn write_docker_ssh_ts_manifest(dir: &Path, port: u16, container_name: &str) {
+    let payload_escaped = PAYLOAD.replace('\n', "\\n");
+    let ts = TS_MANIFEST_TEMPLATE
+        .replace("__PORT__", &port.to_string())
+        .replace("__CONTAINER__", container_name)
+        .replace("__IMAGE__", E2E_IMAGE)
+        .replace("__PAYLOAD__", &payload_escaped);
+    std::fs::write(dir.join("vaelenv.ts"), ts).unwrap();
+}
+
+fn require_docker_or_skip() -> bool {
+    let require_docker = std::env::var("VAELHEARTH_REQUIRE_DOCKER_E2E").as_deref() == Ok("1");
+    if docker_available() {
+        return true;
+    }
+    assert!(
+        !require_docker,
+        "VAELHEARTH_REQUIRE_DOCKER_E2E=1 but `docker info` failed"
+    );
+    eprintln!(
+        "skipping docker ssh e2e because docker daemon is unavailable and VAELHEARTH_REQUIRE_DOCKER_E2E != 1"
+    );
+    false
+}
+
+fn run_and_assert_docker_ssh_e2e(dir: &Path, state: &Path, cache: &Path, container_name: &str) {
+    let denied = run_vh(
+        dir,
+        state,
+        cache,
+        &["--strict-trust", "job", "run", "ssh_e2e"],
+    );
+    assert!(!denied.status.success(), "expected strict trust denial");
+    let denied_err = String::from_utf8_lossy(&denied.stderr);
+    assert!(
+        denied_err.contains("VH502"),
+        "expected VH502 denial, got:\n{denied_err}"
+    );
+    assert!(
+        !container_exists(container_name),
+        "docker_down did not clean up container after strict failure"
+    );
+
+    assert!(
+        run_vh(dir, state, cache, &["trust", "add"])
+            .status
+            .success()
+    );
+    assert!(
+        run_vh(dir, state, cache, &["trust", "add", "--host", "sandbox"])
+            .status
+            .success()
+    );
+
+    let run_ok = run_vh(
+        dir,
+        state,
+        cache,
+        &["--strict-trust", "job", "run", "ssh_e2e"],
+    );
+    assert!(
+        run_ok.status.success(),
+        "ssh_e2e failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&run_ok.stdout),
+        String::from_utf8_lossy(&run_ok.stderr),
+    );
+
+    let proof_raw = std::fs::read_to_string(dir.join("ssh-proof.json")).unwrap();
+    let proof: serde_json::Value = serde_json::from_str(&proof_raw).unwrap();
+    assert_eq!(proof["exec_out"], serde_json::json!(["Linux", "tester"]));
+    assert_eq!(proof["stat_size"], PAYLOAD.len());
+    assert_eq!(proof["stat_is_file"], true);
+    assert_eq!(proof["listing"], serde_json::json!(["payload.txt"]));
+    assert_eq!(proof["downloaded"], PAYLOAD);
+    assert_eq!(proof["closed"], true);
+    assert!(
+        !container_exists(container_name),
+        "container leaked after ssh_e2e"
+    );
+}
+
 #[test]
 fn e2e_docker_sshd_inventory_sftp_and_strict_trust() {
-    let require_docker = std::env::var("VAELHEARTH_REQUIRE_DOCKER_E2E").as_deref() == Ok("1");
-    if !docker_available() {
-        assert!(
-            !require_docker,
-            "VAELHEARTH_REQUIRE_DOCKER_E2E=1 but `docker info` failed"
-        );
-        eprintln!(
-            "skipping docker ssh e2e because docker daemon is unavailable and VAELHEARTH_REQUIRE_DOCKER_E2E != 1"
-        );
+    if !require_docker_or_skip() {
         return;
     }
-
     ensure_sshd_image();
 
     let dir = tempfile::tempdir().unwrap();
@@ -230,69 +413,42 @@ fn e2e_docker_sshd_inventory_sftp_and_strict_trust() {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let container_name = format!("vh-e2e-{}-{nanos}", std::process::id());
+    let container_name = format!("vh-e2e-yaml-{}-{nanos}", std::process::id());
     let _guard = ContainerGuard {
         name: container_name.clone(),
     };
     let port = free_tcp_port();
     write_docker_ssh_manifest(dir.path(), port, &container_name);
 
-    let denied = run_vh(
-        dir.path(),
-        state.path(),
-        cache.path(),
-        &["--strict-trust", "job", "run", "ssh_e2e"],
-    );
-    assert!(!denied.status.success(), "expected strict trust denial");
-    let denied_err = String::from_utf8_lossy(&denied.stderr);
-    assert!(
-        denied_err.contains("VH502"),
-        "expected VH502 denial, got:\n{denied_err}"
-    );
-    assert!(
-        !container_exists(&container_name),
-        "docker_down did not clean up container after strict failure"
-    );
+    run_and_assert_docker_ssh_e2e(dir.path(), state.path(), cache.path(), &container_name);
+}
 
-    assert!(
-        run_vh(dir.path(), state.path(), cache.path(), &["trust", "add"])
-            .status
-            .success()
-    );
-    assert!(
-        run_vh(
-            dir.path(),
-            state.path(),
-            cache.path(),
-            &["trust", "add", "--host", "sandbox"],
-        )
-        .status
-        .success()
-    );
+#[test]
+fn e2e_vaelenv_ts_docker_sshd_inventory_sftp_and_strict_trust() {
+    if !require_docker_or_skip() {
+        return;
+    }
+    ensure_sshd_image();
 
-    let run_ok = run_vh(
-        dir.path(),
-        state.path(),
-        cache.path(),
-        &["--strict-trust", "job", "run", "ssh_e2e"],
-    );
-    assert!(
-        run_ok.status.success(),
-        "ssh_e2e failed:\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&run_ok.stdout),
-        String::from_utf8_lossy(&run_ok.stderr),
-    );
+    let dir = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("keys")).unwrap();
 
-    let proof_raw = std::fs::read_to_string(dir.path().join("ssh-proof.json")).unwrap();
-    let proof: serde_json::Value = serde_json::from_str(&proof_raw).unwrap();
-    assert_eq!(proof["exec_out"], serde_json::json!(["Linux", "tester"]));
-    assert_eq!(proof["stat_size"], PAYLOAD.len());
-    assert_eq!(proof["stat_is_file"], true);
-    assert_eq!(proof["listing"], serde_json::json!(["payload.txt"]));
-    assert_eq!(proof["downloaded"], PAYLOAD);
-    assert_eq!(proof["closed"], true);
-    assert!(
-        !container_exists(&container_name),
-        "container leaked after ssh_e2e"
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let container_name = format!("vh-e2e-ts-{}-{nanos}", std::process::id());
+    let _guard = ContainerGuard {
+        name: container_name.clone(),
+    };
+    let port = free_tcp_port();
+    write_docker_ssh_ts_manifest(dir.path(), port, &container_name);
+
+    run_and_assert_docker_ssh_e2e(dir.path(), state.path(), cache.path(), &container_name);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("ts-step-ran.txt")).unwrap(),
+        "ok"
     );
 }

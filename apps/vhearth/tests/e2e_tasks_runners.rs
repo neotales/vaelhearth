@@ -393,3 +393,259 @@ tasks:
     let lines: Vec<&str> = order.lines().collect();
     assert_eq!(lines, ["pre", "post", "consumed"]);
 }
+
+const PORTABLE_MANIFEST: &str = r#"
+format_version: 1
+env:
+  P_MODE: portable-zero-shell
+tasks:
+  portable_default:
+    env:
+      PATH: ""
+    run: |
+      export ITEM="val"
+      dotenv "portable.env"
+      MSG="$(printf '%s:%s' $ITEM $FROM_DOTENV)"
+      if -n "$MSG" {
+        echo "$MSG:{{ .context }}:{{ .os.platform }}" | cat -n > portable-default.txt
+      } else {
+        exit 1
+      }
+      mkdir_unused_no="$(pwd)"
+      pushd sub > pstack.txt
+      pwd > sub_pwd.txt
+      popd > pstack_pop.txt
+  shell_alias:
+    needs: [portable_default]
+    use: shell
+    env:
+      PATH: ""
+    run: |
+      (echo "first" && echo "second") > shell-alias.txt
+      (exit 1) || echo "recovered" >> shell-alias.txt
+  vrun_file:
+    needs: [shell_alias]
+    use: vrun
+    args: ["world"]
+    env:
+      PATH: ""
+    run: scripts/greet.vrun
+  vaeljs_shell:
+    needs: [vrun_file]
+    use: vaeljs
+    run: |
+      import { shellSync } from "vael:exec";
+      import { writeTextFile } from "vael:fs";
+      const res = shellSync(
+        'MSG="$(printf "%s=%02d" ok 7)" && echo "$MSG" | cat -n',
+        { env: { PATH: "" }, args: ["ignored"] }
+      );
+      if (!res.success || res.code !== 0) {
+        throw new Error(`shellSync failed: ${res.stderrText()}`);
+      }
+      writeTextFile("js-shell.txt", res.text().trim());
+"#;
+
+#[test]
+fn e2e_portable_shell_without_external_shells() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    std::fs::create_dir_all(root.join("scripts")).unwrap();
+    std::fs::write(root.join("portable.env"), "FROM_DOTENV=dotenv-ok\n").unwrap();
+    std::fs::write(
+        root.join("scripts/greet.vrun"),
+        "echo \"vrun:$1:{{ .env.P_MODE }}\" > vrun-file.txt\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("vaelenv.yaml"), PORTABLE_MANIFEST).unwrap();
+
+    assert_ok(
+        &run_vh(root, &["run", "vaeljs_shell"], &[]),
+        "vh run vaeljs_shell (zero-shell portable)",
+    );
+
+    let default_out = std::fs::read_to_string(root.join("portable-default.txt")).unwrap();
+    assert!(
+        default_out.contains(&format!(
+            "1\tval:dotenv-ok:default:{}",
+            std::env::consts::OS
+        )),
+        "unexpected portable_default output: {default_out:?}"
+    );
+    let sub_pwd = std::fs::read_to_string(root.join("sub/sub_pwd.txt")).unwrap();
+    assert_eq!(
+        Path::new(sub_pwd.trim()).canonicalize().unwrap(),
+        root.join("sub").canonicalize().unwrap()
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("shell-alias.txt"))
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        ["first", "second", "recovered"]
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("vrun-file.txt"))
+            .unwrap()
+            .trim(),
+        "vrun:world:portable-zero-shell"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("js-shell.txt"))
+            .unwrap()
+            .trim(),
+        "1\tok=07"
+    );
+}
+
+const HELPERS_TS: &str = r#"
+import { task, setOutput } from "vael:tasks";
+import { shellSync } from "vael:exec";
+
+export function registerHelperTasks(): void {
+  task("portable_helper", {
+    run() {
+      const sh = shellSync(
+        'MSG="$(printf "%s:%02d" helper 9)" && echo "$MSG" | cat -n',
+        { env: { PATH: "" } }
+      );
+      if (!sh.success || sh.code !== 0) {
+        throw new Error(`helper shellSync failed: ${sh.stderrText()}`);
+      }
+      setOutput("shellLine", sh.text().trim());
+      setOutput("tag", "helper-ok");
+    },
+  });
+}
+"#;
+
+const VAELENV_TS: &str = r#"
+import { defineEnv, env, context } from "vael:hearth";
+import { task, job, setOutput, getOutput } from "vael:tasks";
+import { writeTextFile } from "vael:fs";
+import { registerHelperTasks } from "./helpers.ts";
+
+defineEnv({
+  env: {
+    APP_MODE: "ts-e2e",
+  },
+  dotenv: [".env"],
+});
+
+registerHelperTasks();
+
+task("ts_prep", {
+  needs: ["portable_helper"],
+  run() {
+    const tag = getOutput("portable_helper", "tag");
+    const banner = `${tag}:${env.get("APP_MODE")}:${env.get("TS_DOTENV")}:${context()}`;
+    setOutput("banner", banner);
+  },
+});
+
+task("ts_forced", {
+  if: "false",
+  force: "env.FORCE_TS == '1'",
+  cwd: "ts-sub",
+  run() {
+    writeTextFile("forced.txt", "ts-forced-ok");
+  },
+});
+
+task("ts_cleanup", {
+  run() {
+    writeTextFile("ts-cleanup.txt", "cleaned-from-ts");
+  },
+});
+
+task("ts_fail", {
+  run() {
+    throw new Error("intentional-ts-fail");
+  },
+});
+
+job("ts_pipeline", {
+  steps: [
+    "ts_prep",
+    {
+      id: "verify_step",
+      run() {
+        const banner = getOutput("ts_prep", "banner");
+        const shellLine = getOutput("portable_helper", "shellLine");
+        writeTextFile(
+          "ts-job-proof.json",
+          JSON.stringify({ banner, shellLine })
+        );
+      },
+    },
+  ],
+});
+
+job("ts_fail_cleanup", {
+  steps: [
+    { task: "ts_fail" },
+    { id: "after_fail_cleanup", task: "ts_cleanup", if: "always" },
+  ],
+});
+"#;
+
+#[test]
+fn e2e_vaelenv_ts_tasks_and_jobs_imports() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("ts-sub")).unwrap();
+    std::fs::write(root.join(".env"), "TS_DOTENV=from-dotenv\n").unwrap();
+    std::fs::write(root.join("helpers.ts"), HELPERS_TS).unwrap();
+    std::fs::write(root.join("vaelenv.ts"), VAELENV_TS).unwrap();
+
+    let val = run_vh(root, &["validate", "--format", "json"], &[]);
+    assert_ok(&val, "ts validate");
+    let val_json: serde_json::Value = serde_json::from_slice(&val.stdout).unwrap();
+    assert_eq!(val_json["valid"], true);
+
+    assert_ok(
+        &run_vh(root, &["run", "ts_forced"], &[]),
+        "ts_forced skipped",
+    );
+    assert!(!root.join("ts-sub/forced.txt").exists());
+
+    assert_ok(
+        &run_vh(root, &["run", "ts_forced"], &[("FORCE_TS", "1")]),
+        "ts_forced with FORCE_TS",
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("ts-sub/forced.txt")).unwrap(),
+        "ts-forced-ok"
+    );
+
+    assert_ok(
+        &run_vh(root, &["job", "run", "ts_pipeline"], &[]),
+        "ts_pipeline",
+    );
+    let proof_raw = std::fs::read_to_string(root.join("ts-job-proof.json")).unwrap();
+    let proof: serde_json::Value = serde_json::from_str(&proof_raw).unwrap();
+    assert_eq!(proof["banner"], "helper-ok:ts-e2e:from-dotenv:default");
+    assert_eq!(proof["shellLine"], "1\thelper:09");
+
+    let fail_job = run_vh(root, &["job", "run", "ts_fail_cleanup"], &[]);
+    assert!(!fail_job.status.success(), "ts_fail_cleanup must fail");
+    let fail_err = String::from_utf8_lossy(&fail_job.stderr);
+    assert!(
+        fail_err.contains("intentional-ts-fail"),
+        "expected JS error message in stderr, got:\n{fail_err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("ts-cleanup.txt")).unwrap(),
+        "cleaned-from-ts"
+    );
+
+    let exported = run_vh(root, &["export", "--kind", "yaml"], &[]);
+    assert_ok(&exported, "ts export yaml");
+    let yaml = String::from_utf8_lossy(&exported.stdout);
+    assert!(yaml.contains("ts_prep"), "exported YAML missing ts_prep");
+    assert!(
+        yaml.contains("ts_pipeline"),
+        "exported YAML missing ts_pipeline"
+    );
+}

@@ -103,7 +103,13 @@ pub const BUILTINS: &[BuiltinEntry] = &[
     },
     BuiltinEntry {
         specifier: vaeljs_std::exec::SPECIFIER,
-        exports: &["execSync", "runSync", "whichSync", "whichAllSync"],
+        exports: &[
+            "execSync",
+            "runSync",
+            "shellSync",
+            "whichSync",
+            "whichAllSync",
+        ],
     },
     BuiltinEntry {
         specifier: "vael:template",
@@ -635,22 +641,39 @@ fn build_exec_object<'js>(ctx: &Ctx<'js>, host: &Rc<HostContext>) -> Result<Obje
                 let spec = build_command_spec(&ctx, &argv, opts.0, &root, &env_ref.borrow())?;
                 let output = exec_sync(&spec)
                     .map_err(|e| throw_js_error(&ctx, e.code().as_str(), &e.to_string()))?;
-                let stdout_text = String::from_utf8_lossy(&output.stdout).into_owned();
-                let stderr_text = String::from_utf8_lossy(&output.stderr).into_owned();
-                let res = Object::new(ctx.clone())?;
-                res.set("code", output.code)?;
-                res.set("success", output.success)?;
-                res.set("stdout", TypedArray::new(ctx.clone(), output.stdout)?)?;
-                res.set("stderr", TypedArray::new(ctx.clone(), output.stderr)?)?;
-                res.set(
-                    "text",
-                    Function::new(ctx.clone(), move || stdout_text.clone())?,
-                )?;
-                res.set(
-                    "stderrText",
-                    Function::new(ctx, move || stderr_text.clone())?,
-                )?;
-                Ok(res)
+                build_exec_output_object(
+                    &ctx,
+                    output.code,
+                    output.success,
+                    output.stdout,
+                    output.stderr,
+                )
+            },
+        )?,
+    )?;
+
+    let env_ref = Rc::clone(&host.env);
+    let root = host.project_root.clone();
+    obj.set(
+        "shellSync",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, script: String, opts: Opt<Object<'js>>| -> Result<Object<'js>> {
+                let opts_obj = opts.0;
+                let cwd = opts_obj
+                    .as_ref()
+                    .and_then(|o| o.get::<_, Option<String>>("cwd").ok())
+                    .flatten()
+                    .map_or_else(|| root.clone(), |s| resolve_path(&root, &s));
+                let runner = build_portable_runner(&cwd, &env_ref.borrow(), opts_obj.as_ref());
+                let out = if runner.is_script_file(&script) {
+                    runner.output_file(resolve_path(&cwd, script.trim()))
+                } else {
+                    runner.output(&script)
+                }
+                .map_err(|e| throw_js_error(&ctx, "VAEL_EXEC_SCRIPT", &e.to_string()))?;
+                let code = out.code;
+                build_exec_output_object(&ctx, code, code == 0, out.stdout, out.stderr)
             },
         )?,
     )?;
@@ -754,6 +777,58 @@ fn build_command_spec<'js>(
         }
     }
     Ok(spec)
+}
+
+fn build_exec_output_object<'js>(
+    ctx: &Ctx<'js>,
+    code: i32,
+    success: bool,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+) -> Result<Object<'js>> {
+    let stdout_text = String::from_utf8_lossy(&stdout).into_owned();
+    let stderr_text = String::from_utf8_lossy(&stderr).into_owned();
+    let res = Object::new(ctx.clone())?;
+    res.set("code", code)?;
+    res.set("success", success)?;
+    res.set("stdout", TypedArray::new(ctx.clone(), stdout)?)?;
+    res.set("stderr", TypedArray::new(ctx.clone(), stderr)?)?;
+    res.set(
+        "text",
+        Function::new(ctx.clone(), move || stdout_text.clone())?,
+    )?;
+    res.set(
+        "stderrText",
+        Function::new(ctx.clone(), move || stderr_text.clone())?,
+    )?;
+    Ok(res)
+}
+
+fn build_portable_runner(
+    cwd: &Path,
+    default_env: &indexmap::IndexMap<String, String>,
+    opts: Option<&Object<'_>>,
+) -> neotales_exec_script::Runner {
+    let fail_fast = opts
+        .and_then(|o| o.get::<_, Option<bool>>("failFast").ok())
+        .flatten()
+        .unwrap_or(true);
+    let mut runner = neotales_exec_script::Runner::new()
+        .current_dir(cwd)
+        .env_clear()
+        .envs(default_env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .fail_fast(fail_fast);
+    if let Some(o) = opts {
+        if let Ok(extra_env) = o.get::<_, Object<'_>>("env") {
+            for (k, v) in extra_env.props::<String, String>().flatten() {
+                runner = runner.env(k, v);
+            }
+        }
+        if let Ok(extra_args) = o.get::<_, Vec<String>>("args") {
+            runner = runner.args(extra_args);
+        }
+    }
+    runner
 }
 
 fn build_template_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
