@@ -163,6 +163,7 @@ pub fn execute_task_plan(
     let host_os = std::env::consts::OS;
 
     let mut had_failure = false;
+    let mut first_error: Option<Diagnostic> = None;
 
     for node in &plan.order {
         if opts.cancellation.is_cancelled() {
@@ -277,7 +278,7 @@ pub fn execute_task_plan(
             || resolve_cwd(opts.project_root, action.cwd.as_deref()),
             Path::to_path_buf,
         );
-        let action_outcome = run_action(
+        let action_outcome = match run_action(
             project,
             &node.key,
             action.uses.as_deref(),
@@ -290,7 +291,28 @@ pub fn execute_task_plan(
             &resolved.values,
             &all_outputs,
             opts,
-        )?;
+        ) {
+            Ok(outcome) => outcome,
+            Err(diag) => {
+                let allow_fail = node.definition.allow_failure;
+                outcomes.insert(node.key.clone(), TaskOutcome::Failed);
+                results.push(TaskRunResult {
+                    name: node.key.clone(),
+                    outcome: TaskOutcome::Failed,
+                    exit_code: Some(1),
+                    message: Some(diag.message.clone()),
+                    outputs: BTreeMap::new(),
+                    allow_failure: allow_fail,
+                });
+                if !allow_fail {
+                    had_failure = true;
+                    if first_error.is_none() {
+                        first_error = Some(diag);
+                    }
+                }
+                continue;
+            }
+        };
         let (code, task_outputs, err_msg) = (
             action_outcome.code,
             action_outcome.outputs,
@@ -329,6 +351,10 @@ pub fn execute_task_plan(
         }
     }
 
+    if let Some(err) = first_error {
+        return Err(err);
+    }
+
     Ok(TaskRunReport {
         target: plan.target.clone(),
         context: plan.context.clone(),
@@ -350,6 +376,7 @@ pub fn execute_job_plan(
     let mut step_results = Vec::new();
     let mut outcomes: BTreeMap<String, TaskOutcome> = BTreeMap::new();
     let mut all_outputs: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let mut first_error: Option<Diagnostic> = None;
     let host_os = std::env::consts::OS;
 
     for job_key in &plan.jobs {
@@ -499,7 +526,22 @@ pub fn execute_job_plan(
                     stdout: opts.stdout.clone(),
                     stderr: opts.stderr.clone(),
                 };
-                let task_report = execute_task_plan(project, &task_plan, &sub_opts)?;
+                let task_report = match execute_task_plan(project, &task_plan, &sub_opts) {
+                    Ok(report) => report,
+                    Err(diag) => {
+                        record_step_error(
+                            job_key,
+                            &step.step_id,
+                            step.step.allow_failure,
+                            diag,
+                            &mut outcomes,
+                            &mut step_results,
+                            &mut had_failure,
+                            &mut first_error,
+                        );
+                        continue;
+                    }
+                };
                 let ok = task_report.succeeded();
                 let last_code = task_report.tasks.last().and_then(|t| t.exit_code);
                 for tr in task_report.tasks {
@@ -543,7 +585,7 @@ pub fn execute_job_plan(
             }
 
             let cwd = effective_cwd.unwrap_or_else(|| opts.project_root.to_path_buf());
-            let action_outcome = run_action(
+            let action_outcome = match run_action(
                 project,
                 &step.step_id,
                 step.step.uses.as_deref(),
@@ -556,7 +598,22 @@ pub fn execute_job_plan(
                 &step_env.values,
                 &all_outputs,
                 opts,
-            )?;
+            ) {
+                Ok(outcome) => outcome,
+                Err(diag) => {
+                    record_step_error(
+                        job_key,
+                        &step.step_id,
+                        step.step.allow_failure,
+                        diag,
+                        &mut outcomes,
+                        &mut step_results,
+                        &mut had_failure,
+                        &mut first_error,
+                    );
+                    continue;
+                }
+            };
             let (code, step_outputs, err_msg) = (
                 action_outcome.code,
                 action_outcome.outputs,
@@ -593,11 +650,43 @@ pub fn execute_job_plan(
         }
     }
 
+    if let Some(err) = first_error {
+        return Err(err);
+    }
+
     Ok(JobRunReport {
         target: plan.target.clone(),
         context: plan.context.clone(),
         steps: step_results,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_step_error(
+    job_key: &str,
+    step_id: &str,
+    allow_failure: bool,
+    diag: Diagnostic,
+    outcomes: &mut BTreeMap<String, TaskOutcome>,
+    step_results: &mut Vec<StepRunResult>,
+    had_failure: &mut bool,
+    first_error: &mut Option<Diagnostic>,
+) {
+    outcomes.insert(step_id.to_owned(), TaskOutcome::Failed);
+    step_results.push(StepRunResult {
+        job_key: job_key.to_owned(),
+        step_id: step_id.to_owned(),
+        outcome: TaskOutcome::Failed,
+        exit_code: Some(1),
+        message: Some(diag.message.clone()),
+        allow_failure,
+    });
+    if !allow_failure {
+        *had_failure = true;
+        if first_error.is_none() {
+            *first_error = Some(diag);
+        }
+    }
 }
 
 /// Runs an ad-hoc command (`vh exec -- <cmd> [args...]`) inside the resolved project environment.

@@ -996,16 +996,18 @@ fn build_ssh_connection_object<'js>(
     )?;
 
     let s = Rc::clone(state);
+    let upload_root = host.project_root.clone();
     sftp.set(
         "uploadSync",
         Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>, local_path: String, remote_path: String| -> Result<()> {
+                let resolved_local = resolve_path(&upload_root, &local_path);
                 let _ = s
                     .borrow_mut()
                     .sftp_upload(
                         conn_id,
-                        Path::new(&local_path),
+                        &resolved_local,
                         &remote_path,
                         &SftpTransferOptions::default(),
                     )
@@ -1016,17 +1018,19 @@ fn build_ssh_connection_object<'js>(
     )?;
 
     let s = Rc::clone(state);
+    let download_root = host.project_root.clone();
     sftp.set(
         "downloadSync",
         Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>, remote_path: String, local_path: String| -> Result<()> {
+                let resolved_local = resolve_path(&download_root, &local_path);
                 let _ = s
                     .borrow_mut()
                     .sftp_download(
                         conn_id,
                         &remote_path,
-                        Path::new(&local_path),
+                        &resolved_local,
                         &SftpTransferOptions::default(),
                     )
                     .map_err(|e| throw_js_error(&ctx, e.code().as_str(), &e.to_string()))?;
