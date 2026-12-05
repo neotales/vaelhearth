@@ -1,0 +1,16 @@
+[package]
+name = "vaelhearth-policy"
+description = "Trust policy, capability grants, and runtime secret redaction for Vaelhearth"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+vaelhearth-core.workspace = true
+serde.workspace = true

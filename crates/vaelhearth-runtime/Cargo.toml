@@ -1,0 +1,32 @@
+[package]
+name = "vaelhearth-runtime"
+description = "Environment resolution, process/script execution, DAG task/job scheduler, and inspection for Vaelhearth"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+vaelhearth-config.workspace = true
+vaelhearth-core.workspace = true
+vaelhearth-js.workspace = true
+vaelhearth-policy.workspace = true
+indexmap.workspace = true
+neotales-args.workspace = true
+neotales-dotenv.workspace = true
+neotales-env.workspace = true
+neotales-exec.workspace = true
+neotales-exec-script.workspace = true
+neotales-run-script.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

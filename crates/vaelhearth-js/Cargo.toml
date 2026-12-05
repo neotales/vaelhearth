@@ -1,0 +1,27 @@
+[package]
+name = "vaelhearth-js"
+description = "Embedded VaelJS QuickJS runtime and custom vael:* host modules for Vaelhearth"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+vaelhearth-core.workspace = true
+vaelhearth-policy.workspace = true
+indexmap.workspace = true
+rquickjs.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+url.workspace = true
+vaeljs-builtins.workspace = true
+vaeljs-module-policy.workspace = true
+vaeljs-std.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

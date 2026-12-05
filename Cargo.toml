@@ -1,0 +1,58 @@
+[workspace]
+resolver = "3"
+members = [
+    "apps/vhearth",
+    "crates/vaelhearth-core",
+    "crates/vaelhearth-policy",
+    "crates/vaelhearth-config",
+    "crates/vaelhearth-js",
+    "crates/vaelhearth-runtime",
+]
+exclude = ["submodules/rs-ospm", "submodules/rs-vaults"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.0"
+license = "MIT"
+authors = ["NeoTales", "x0craft"]
+repository = "https://github.com/neotales/vaelhearth"
+
+[workspace.dependencies]
+vaelhearth-core = { path = "crates/vaelhearth-core" }
+vaelhearth-policy = { path = "crates/vaelhearth-policy" }
+vaelhearth-config = { path = "crates/vaelhearth-config" }
+vaelhearth-js = { path = "crates/vaelhearth-js" }
+vaelhearth-runtime = { path = "crates/vaelhearth-runtime" }
+
+neotales-args = "=0.0.0-alpha.1"
+neotales-dotenv = "=0.0.0-alpha.1"
+neotales-env = "=0.0.0-alpha.1"
+neotales-exec = "=0.0.0-alpha.2"
+neotales-exec-script = "=0.0.0-alpha.2"
+neotales-run-script = "=0.0.0-alpha.2"
+
+vaeljs-builtins = { version = "=0.0.0-alpha.4", features = ["ansi", "assert", "chars", "console", "fmt", "os", "path", "slices", "strings", "uuid"] }
+vaeljs-module-policy = { version = "=0.0.0-alpha.4", features = ["typescript"] }
+vaeljs-std = { version = "=0.0.0-alpha.4", features = ["archive", "crypto", "exec", "fetch", "fs", "os", "ssh", "template"] }
+rquickjs = { version = "=0.15.0", default-features = false, features = ["loader", "std"] }
+
+clap = { version = "4", features = ["derive"] }
+ctrlc = "3.5"
+hex = "0.4"
+indexmap = { version = "2", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+sha2 = "0.11"
+tempfile = "3"
+thiserror = "2"
+toml = { version = "0.9", features = ["preserve_order"] }
+url = "2"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = "warn"
+pedantic = "warn"

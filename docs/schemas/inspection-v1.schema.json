@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Vaelhearth Inspection Report v1",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "format_version",
+    "context",
+    "source",
+    "contexts",
+    "environment",
+    "tasks",
+    "jobs",
+    "tools",
+    "vaults"
+  ],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "format_version": { "type": "integer", "const": 1 },
+    "context": { "type": "string" },
+    "source": { "type": "string" },
+    "contexts": { "type": "array", "items": { "type": "string" } },
+    "environment": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["key", "value", "source", "secret"],
+        "properties": {
+          "key": { "type": "string" },
+          "value": { "type": "string" },
+          "source": { "type": "object" },
+          "secret": { "type": "boolean" }
+        }
+      }
+    },
+    "tasks": { "type": "array" },
+    "jobs": { "type": "array", "items": { "type": "string" } },
+    "tools": { "type": "array", "items": { "type": "string" } },
+    "vaults": { "type": "array", "items": { "type": "string" } }
+  }
+}

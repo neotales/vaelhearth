@@ -1,0 +1,246 @@
+//! Project loading, local overlay composition, and content-addressed
+//! `.vaelenv.ts` declarative evaluation caching.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use vaelhearth_config::{
+    ConfigFormat, DiscoveredProject, discover_local_overlay, discover_project_entry,
+    merge_projects, parse_static_file, resolve_explicit_entry,
+};
+use vaelhearth_core::{DEFAULT_CONTEXT, Diagnostic, DiagnosticCategory, FORMAT_VERSION, Project};
+use vaelhearth_js::{VaelJsOptions, eval_config_file};
+
+/// A fully loaded and composed project manifest ready for planning or execution.
+#[derive(Clone, Debug)]
+pub struct LoadedProject {
+    pub discovered: DiscoveredProject,
+    pub project: Project,
+    pub cache_hit: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CachedEvalManifest {
+    schema_version: u32,
+    os: String,
+    arch: String,
+    context: String,
+    inputs: BTreeMap<String, String>,
+    project: Project,
+}
+
+/// Returns the root directory for `.vaelenv.ts` static evaluation caches.
+#[must_use]
+pub fn eval_cache_dir() -> PathBuf {
+    let base = std::env::var_os("VAELHEARTH_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("XDG_CACHE_HOME").map(|p| PathBuf::from(p).join("vaelhearth")))
+        .or_else(|| {
+            std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".cache").join("vaelhearth"))
+        })
+        .unwrap_or_else(|| std::env::temp_dir().join("vaelhearth-cache"));
+    base.join("eval")
+}
+
+/// Summary of cached `.vaelenv.ts` evaluation files.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct EvalCacheStatus {
+    pub dir: String,
+    pub entries: usize,
+    pub total_bytes: u64,
+}
+
+/// Returns count and size of cached `.vaelenv.ts` manifests.
+#[must_use]
+pub fn eval_cache_status(cache_dir: Option<&Path>) -> EvalCacheStatus {
+    let dir = cache_dir.map_or_else(eval_cache_dir, Path::to_path_buf);
+    let mut entries = 0usize;
+    let mut total_bytes = 0u64;
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for item in rd.flatten() {
+            let path = item.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("json") {
+                entries += 1;
+                if let Ok(meta) = item.metadata() {
+                    total_bytes += meta.len();
+                }
+            }
+        }
+    }
+    EvalCacheStatus {
+        dir: dir.to_string_lossy().into_owned(),
+        entries,
+        total_bytes,
+    }
+}
+
+/// Removes all cached `.vaelenv.ts` evaluation entries.
+///
+/// # Errors
+///
+/// Returns a runtime diagnostic if deletion fails.
+pub fn clear_eval_cache(cache_dir: Option<&Path>) -> Result<usize, Diagnostic> {
+    let dir = cache_dir.map_or_else(eval_cache_dir, Path::to_path_buf);
+    if !dir.exists() {
+        return Ok(0);
+    }
+    let mut removed = 0usize;
+    let rd = std::fs::read_dir(&dir).map_err(|err| {
+        Diagnostic::new(
+            DiagnosticCategory::Runtime,
+            "VH620",
+            format!("failed to read cache directory {}: {err}", dir.display()),
+        )
+    })?;
+    for item in rd.flatten() {
+        let path = item.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("json") {
+            std::fs::remove_file(&path).map_err(|err| {
+                Diagnostic::new(
+                    DiagnosticCategory::Runtime,
+                    "VH620",
+                    format!("failed to remove cache entry {}: {err}", path.display()),
+                )
+            })?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+/// Discovers, loads (using static cache for `.vaelenv.ts` when valid), and merges local overlays.
+///
+/// # Errors
+///
+/// Returns diagnostics on missing projects, parse/JS evaluation failures, or overlay traversal errors.
+pub fn load_project(
+    explicit_path: Option<&Path>,
+    start_dir: &Path,
+    context: Option<&str>,
+    use_cache: bool,
+    cache_dir_override: Option<&Path>,
+) -> Result<LoadedProject, Diagnostic> {
+    let env_project = std::env::var_os("VAELHEARTH_PROJECT").map(PathBuf::from);
+    let discovered = if let Some(path) = explicit_path {
+        resolve_explicit_entry(path)?
+    } else if let Some(path) = env_project.as_deref() {
+        resolve_explicit_entry(path)?
+    } else {
+        discover_project_entry(start_dir)?
+    };
+
+    let active_ctx = context
+        .map(str::to_owned)
+        .or_else(|| std::env::var("VAELHEARTH_CONTEXT").ok())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_CONTEXT.to_owned());
+
+    let (mut project, cache_hit) = match discovered.format {
+        ConfigFormat::ScriptTs | ConfigFormat::ScriptJs => {
+            load_ts_with_cache(&discovered, &active_ctx, use_cache, cache_dir_override)?
+        }
+        _ => (parse_static_file(&discovered.entry)?, false),
+    };
+
+    if let Some(overlay_path) = discover_local_overlay(&discovered.root)? {
+        let overlay = parse_static_file(&overlay_path)?;
+        project = merge_projects(project, overlay);
+    }
+
+    Ok(LoadedProject {
+        discovered,
+        project,
+        cache_hit,
+    })
+}
+
+fn load_ts_with_cache(
+    discovered: &DiscoveredProject,
+    active_ctx: &str,
+    use_cache: bool,
+    cache_dir_override: Option<&Path>,
+) -> Result<(Project, bool), Diagnostic> {
+    let cache_dir = cache_dir_override.map_or_else(eval_cache_dir, Path::to_path_buf);
+    let cache_file = cache_path_for_entry(&cache_dir, &discovered.entry, active_ctx);
+
+    if use_cache
+        && cache_file.is_file()
+        && let Ok(raw) = std::fs::read_to_string(&cache_file)
+        && let Ok(cached) = serde_json::from_str::<CachedEvalManifest>(&raw)
+        && is_cache_valid(&cached, active_ctx)
+    {
+        return Ok((cached.project, true));
+    }
+
+    let mut js_opts = VaelJsOptions::new(&discovered.root);
+    active_ctx.clone_into(&mut js_opts.active_context);
+    let evaluated = eval_config_file(&discovered.entry, js_opts)?;
+
+    if use_cache && let Ok(inputs) = hash_files(evaluated.loaded_files.iter().map(PathBuf::as_path))
+    {
+        let record = CachedEvalManifest {
+            schema_version: FORMAT_VERSION,
+            os: std::env::consts::OS.to_owned(),
+            arch: std::env::consts::ARCH.to_owned(),
+            context: active_ctx.to_owned(),
+            inputs,
+            project: evaluated.project.clone(),
+        };
+        if std::fs::create_dir_all(&cache_dir).is_ok()
+            && let Ok(json) = serde_json::to_string_pretty(&record)
+        {
+            let _ = std::fs::write(&cache_file, json);
+        }
+    }
+
+    Ok((evaluated.project, false))
+}
+
+fn cache_path_for_entry(cache_dir: &Path, entry: &Path, active_ctx: &str) -> PathBuf {
+    let canon = std::fs::canonicalize(entry).unwrap_or_else(|_| entry.to_path_buf());
+    let mut hasher = Sha256::new();
+    hasher.update(canon.to_string_lossy().as_bytes());
+    hasher.update(b"|");
+    hasher.update(std::env::consts::OS.as_bytes());
+    hasher.update(b"|");
+    hasher.update(std::env::consts::ARCH.as_bytes());
+    hasher.update(b"|");
+    hasher.update(active_ctx.as_bytes());
+    let key = hex::encode(hasher.finalize());
+    cache_dir.join(format!("{key}.json"))
+}
+
+fn hash_files<'a>(
+    paths: impl Iterator<Item = &'a Path>,
+) -> std::io::Result<BTreeMap<String, String>> {
+    let mut out = BTreeMap::new();
+    for p in paths {
+        let bytes = std::fs::read(p)?;
+        let digest = hex::encode(Sha256::digest(&bytes));
+        out.insert(p.to_string_lossy().into_owned(), digest);
+    }
+    Ok(out)
+}
+
+fn is_cache_valid(cached: &CachedEvalManifest, active_ctx: &str) -> bool {
+    if cached.schema_version != FORMAT_VERSION
+        || cached.os != std::env::consts::OS
+        || cached.arch != std::env::consts::ARCH
+        || cached.context != active_ctx
+        || cached.inputs.is_empty()
+    {
+        return false;
+    }
+    for (path_str, expected_hash) in &cached.inputs {
+        let Ok(bytes) = std::fs::read(path_str) else {
+            return false;
+        };
+        let actual = hex::encode(Sha256::digest(&bytes));
+        if &actual != expected_hash {
+            return false;
+        }
+    }
+    true
+}

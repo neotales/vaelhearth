@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Vaelhearth Diagnostic v1",
+  "type": "object",
+  "required": ["category", "code", "message"],
+  "properties": {
+    "category": {
+      "type": "string",
+      "enum": ["usage", "validation", "not_found", "trust", "tool", "runtime", "internal"]
+    },
+    "code": { "type": "string" },
+    "message": { "type": "string" },
+    "span": {
+      "type": "object",
+      "required": ["path", "line", "column"],
+      "properties": {
+        "path": { "type": "string" },
+        "line": { "type": "integer", "minimum": 0 },
+        "column": { "type": "integer", "minimum": 0 }
+      }
+    }
+  }
+}

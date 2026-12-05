@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Vaelhearth Validation Report v1",
+  "type": "object",
+  "required": ["schema_version", "valid", "format_version", "source", "diagnostics"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "valid": { "type": "boolean" },
+    "format_version": { "type": "integer", "const": 1 },
+    "source": { "type": "string" },
+    "diagnostics": {
+      "type": "array",
+      "items": { "$ref": "diagnostic-v1.schema.json" }
+    }
+  }
+}
