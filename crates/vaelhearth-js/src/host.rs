@@ -13,6 +13,7 @@ use rquickjs::{Ctx, Object, Persistent};
 use serde::{Deserialize, Serialize};
 use vaelhearth_core::{Diagnostic, Project};
 use vaelhearth_policy::{CapabilityPolicy, SecretRedactor};
+use vaeljs_std::ssh::SshState;
 
 /// Specification passed from JS `vael:tools` `installTool()` / `ensureTool()`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -83,6 +84,50 @@ pub trait VaultHostBridge: Send + Sync {
     fn vaults(&self) -> Result<Vec<String>, Diagnostic>;
 }
 
+/// Resolved host record exposed by `InventoryHostBridge`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct InventoryHostInfo {
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub password: Option<String>,
+    pub private_key: Option<String>,
+    pub passphrase: Option<String>,
+    pub known_hosts: Option<String>,
+    pub host_key: Option<String>,
+    pub agent: bool,
+    pub groups: Vec<String>,
+    pub tags: Vec<String>,
+    pub vars: IndexMap<String, String>,
+}
+
+/// Host bridge implemented by `apps/vhearth` (M5) and injected into `vael:inventory`.
+#[allow(clippy::missing_errors_doc)]
+pub trait InventoryHostBridge: Send + Sync {
+    /// Lists inventory hosts, optionally filtered by group or `@tag`.
+    fn hosts(&self, selector: Option<&str>) -> Result<Vec<InventoryHostInfo>, Diagnostic>;
+
+    /// Looks up one host definition (including resolved auth/trust credentials).
+    fn host(&self, name: &str) -> Result<InventoryHostInfo, Diagnostic>;
+
+    /// Lists inventory group memberships.
+    fn groups(&self) -> Result<BTreeMap<String, Vec<String>>, Diagnostic>;
+
+    /// Authorizes SSH connection to `name` via `TrustStore`.
+    fn authorize_ssh(&self, name: &str) -> Result<(), Diagnostic>;
+}
+
+/// Schedule metadata surfaced via `vael:cron.schedules()`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProjectScheduleInfo {
+    pub name: String,
+    pub kind: String,
+    pub cron: String,
+    pub timezone: Option<String>,
+    pub enabled: bool,
+}
+
 /// Capturable stream sink for `QuickJS` `console` and `vael:fmt`.
 pub type StreamSink = Arc<Mutex<dyn Write + Send>>;
 
@@ -100,6 +145,9 @@ pub struct HostContext {
     pub stderr: Option<StreamSink>,
     pub tool_bridge: Option<Arc<dyn ToolHostBridge>>,
     pub vault_bridge: Option<Arc<dyn VaultHostBridge>>,
+    pub inventory_bridge: Option<Arc<dyn InventoryHostBridge>>,
+    pub schedules: Vec<ProjectScheduleInfo>,
+    pub ssh_state: Rc<RefCell<SshState>>,
     pub loaded_files: Rc<RefCell<BTreeSet<PathBuf>>>,
     pub evaluated_project: Rc<RefCell<Option<Project>>>,
     pub registered_task_handlers:
@@ -184,7 +232,12 @@ pub fn build_esm_wrapper(specifier: &str, exports: &[&str]) -> String {
 
 /// Helper to throw a JS Error with a `.code` property.
 pub(crate) fn throw_js_error<'js>(ctx: &Ctx<'js>, code: &str, message: &str) -> rquickjs::Error {
-    let escaped_msg = serde_json::to_string(message).unwrap_or_else(|_| "\"error\"".to_owned());
+    let formatted = if message.contains(code) {
+        message.to_owned()
+    } else {
+        format!("[{code}] {message}")
+    };
+    let escaped_msg = serde_json::to_string(&formatted).unwrap_or_else(|_| "\"error\"".to_owned());
     let escaped_code = serde_json::to_string(code).unwrap_or_else(|_| "\"VH_JS_ERROR\"".to_owned());
     let script = format!(
         "(() => {{ const e = new Error({escaped_msg}); e.code = {escaped_code}; return e; }})()"

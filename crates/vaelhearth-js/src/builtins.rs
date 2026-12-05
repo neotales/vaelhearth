@@ -1,7 +1,6 @@
 //! Built-in `vael:*` standard library modules shared with `VaelJS` (`vaeljs-builtins`
 //! and `vaeljs-std`) — strictly `vael:*`-only with zero `node:*`, `npm:`, or remote URLs.
 
-use std::cell::RefCell;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -9,6 +8,7 @@ use std::time::Duration;
 
 use rquickjs::function::Opt;
 use rquickjs::{Array, Ctx, Function, Object, Result, TypedArray, Value};
+use vaelhearth_policy::Capability;
 use vaeljs_std::exec::{CommandSpec, exec_sync, run_sync, which, which_all};
 use vaeljs_std::fs::{
     AtomicWriteOptions, CopyOptions, MkdirOptions, ReadOptions, RemoveOptions, WriteOptions,
@@ -16,8 +16,7 @@ use vaeljs_std::fs::{
     stat, write_file, write_file_atomic, write_text_file,
 };
 use vaeljs_std::ssh::{
-    AuthConfig, ConnectOptions, HostTrust, MAX_SFTP_DIR_ENTRIES, SftpTransferOptions, SshState,
-    Zeroizing,
+    AuthConfig, ConnectOptions, HostTrust, MAX_SFTP_DIR_ENTRIES, SftpTransferOptions, Zeroizing,
 };
 use vaeljs_std::template::{TemplateOptions, escape_html, render};
 
@@ -279,7 +278,7 @@ pub fn install_builtins<'js>(
     modules_map.set(vaeljs_std::fs::SPECIFIER, build_fs_object(ctx, host)?)?;
     modules_map.set(vaeljs_std::exec::SPECIFIER, build_exec_object(ctx, host)?)?;
     modules_map.set("vael:template", build_template_object(ctx)?)?;
-    modules_map.set(vaeljs_std::ssh::SPECIFIER, build_ssh_object(ctx)?)?;
+    modules_map.set(vaeljs_std::ssh::SPECIFIER, build_ssh_object(ctx, host)?)?;
 
     Ok(())
 }
@@ -787,9 +786,64 @@ fn build_template_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     Ok(obj)
 }
 
-fn build_ssh_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
-    let ssh_state = Rc::new(RefCell::new(SshState::new()));
-    let state_for_connect = Rc::clone(&ssh_state);
+pub(crate) struct SshConnectParams {
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub host_key: Option<Vec<u8>>,
+    pub known_hosts: Option<String>,
+    pub password: Option<String>,
+    pub private_key: Option<String>,
+    pub passphrase: Option<String>,
+    pub agent: bool,
+    pub agent_socket: Option<String>,
+    pub connect_timeout_ms: Option<u64>,
+    pub exec_timeout_ms: Option<u64>,
+}
+
+pub(crate) fn connect_ssh_raw<'js>(
+    ctx: &Ctx<'js>,
+    host: &Rc<HostContext>,
+    params: SshConnectParams,
+) -> Result<Object<'js>> {
+    host.policy
+        .require(Capability::SshConnect, &params.host)
+        .map_err(|d| throw_js_error(ctx, &d.code, &d.message))?;
+
+    let trust = HostTrust::from_parts(params.host_key.as_deref(), params.known_hosts.as_deref())
+        .map_err(|e| throw_js_error(ctx, e.code().as_str(), &e.to_string()))?;
+
+    let password = params.password.map(Zeroizing::new);
+    let private_key = params.private_key.map(|s| Zeroizing::new(s.into_bytes()));
+    let passphrase = params.passphrase.map(Zeroizing::new);
+    let auth = AuthConfig::from_parts_with_agent_socket(
+        password,
+        private_key,
+        params.agent,
+        params.agent_socket,
+        passphrase,
+    )
+    .map_err(|e| throw_js_error(ctx, e.code().as_str(), &e.to_string()))?;
+
+    let mut conn_opts = ConnectOptions::new(params.host, params.port, params.username, auth, trust);
+    if let Some(ms) = params.connect_timeout_ms {
+        conn_opts = conn_opts.with_connect_timeout(Duration::from_millis(ms));
+    }
+    if let Some(ms) = params.exec_timeout_ms {
+        conn_opts = conn_opts.with_exec_timeout(Duration::from_millis(ms));
+    }
+
+    let conn_id = host
+        .ssh_state
+        .borrow_mut()
+        .connect(conn_opts)
+        .map_err(|e| throw_js_error(ctx, e.code().as_str(), &e.to_string()))?;
+
+    build_ssh_connection_object(ctx, conn_id, host)
+}
+
+fn build_ssh_object<'js>(ctx: &Ctx<'js>, host: &Rc<HostContext>) -> Result<Object<'js>> {
+    let host_for_connect = Rc::clone(host);
 
     let connect_fn = Function::new(
         ctx.clone(),
@@ -805,44 +859,21 @@ fn build_ssh_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
                 .get::<_, Option<Value<'js>>>("hostKey")?
                 .map(|v| js_value_to_bytes(&ctx, v))
                 .transpose()?;
-            let known_hosts: Option<String> = opts.get("knownHosts")?;
-            let trust = HostTrust::from_parts(host_key.as_deref(), known_hosts.as_deref())
-                .map_err(|e| throw_js_error(&ctx, e.code().as_str(), &e.to_string()))?;
-
-            let password = opts
-                .get::<_, Option<String>>("password")?
-                .map(Zeroizing::new);
-            let private_key = opts
-                .get::<_, Option<String>>("privateKey")?
-                .map(|s| Zeroizing::new(s.into_bytes()));
-            let passphrase = opts
-                .get::<_, Option<String>>("passphrase")?
-                .map(Zeroizing::new);
-            let agent = opts.get::<_, Option<bool>>("agent")?.unwrap_or(false);
-            let agent_socket: Option<String> = opts.get("agentSocket")?;
-            let auth = AuthConfig::from_parts_with_agent_socket(
-                password,
-                private_key,
-                agent,
-                agent_socket,
-                passphrase,
-            )
-            .map_err(|e| throw_js_error(&ctx, e.code().as_str(), &e.to_string()))?;
-
-            let mut conn_opts = ConnectOptions::new(host_name, port, username, auth, trust);
-            if let Some(ms) = opts.get::<_, Option<u64>>("connectTimeoutMs")? {
-                conn_opts = conn_opts.with_connect_timeout(Duration::from_millis(ms));
-            }
-            if let Some(ms) = opts.get::<_, Option<u64>>("execTimeoutMs")? {
-                conn_opts = conn_opts.with_exec_timeout(Duration::from_millis(ms));
-            }
-
-            let conn_id = state_for_connect
-                .borrow_mut()
-                .connect(conn_opts)
-                .map_err(|e| throw_js_error(&ctx, e.code().as_str(), &e.to_string()))?;
-
-            build_ssh_connection_object(&ctx, conn_id, &state_for_connect)
+            let params = SshConnectParams {
+                host: host_name,
+                port,
+                username,
+                host_key,
+                known_hosts: opts.get("knownHosts")?,
+                password: opts.get("password")?,
+                private_key: opts.get("privateKey")?,
+                passphrase: opts.get("passphrase")?,
+                agent: opts.get::<_, Option<bool>>("agent")?.unwrap_or(false),
+                agent_socket: opts.get("agentSocket")?,
+                connect_timeout_ms: opts.get("connectTimeoutMs")?,
+                exec_timeout_ms: opts.get("execTimeoutMs")?,
+            };
+            connect_ssh_raw(&ctx, &host_for_connect, params)
         },
     )?;
 
@@ -856,16 +887,21 @@ fn build_ssh_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
 fn build_ssh_connection_object<'js>(
     ctx: &Ctx<'js>,
     conn_id: u32,
-    state: &Rc<RefCell<SshState>>,
+    host: &Rc<HostContext>,
 ) -> Result<Object<'js>> {
+    let state = &host.ssh_state;
     let conn = Object::new(ctx.clone())?;
 
     let s = Rc::clone(state);
+    let policy = host.policy.clone();
     conn.set(
         "execSync",
         Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>, cmd: String| -> Result<Object<'js>> {
+                policy
+                    .require(Capability::RemoteExec, "vael:ssh.execSync")
+                    .map_err(|d| throw_js_error(&ctx, &d.code, &d.message))?;
                 let output = s
                     .borrow_mut()
                     .exec(conn_id, cmd.as_bytes())

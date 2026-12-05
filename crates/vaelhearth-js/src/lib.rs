@@ -12,8 +12,8 @@ pub mod modules;
 pub mod runtime;
 
 pub use host::{
-    HostContext, HostModule, HostRegistry, ToolHostBridge, ToolInstallRequest, ToolStatusInfo,
-    VaultHostBridge,
+    HostContext, HostModule, HostRegistry, InventoryHostBridge, InventoryHostInfo,
+    ProjectScheduleInfo, ToolHostBridge, ToolInstallRequest, ToolStatusInfo, VaultHostBridge,
 };
 pub use runtime::{
     EvaluatedTsConfig, JsRunOutput, VaelJsOptions, eval_config_file, run_inline_script,

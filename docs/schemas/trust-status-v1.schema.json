@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Vaelhearth Trust Status v1",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "store_path",
+    "project_root",
+    "strict_mode",
+    "trusted",
+    "capabilities",
+    "ssh_hosts"
+  ],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "store_path": { "type": "string" },
+    "project_root": { "type": "string" },
+    "strict_mode": { "type": "boolean" },
+    "trusted": { "type": "boolean" },
+    "capabilities": { "type": "array", "items": { "type": "string" } },
+    "ssh_hosts": { "type": "array", "items": { "type": "string" } }
+  }
+}

@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 
 mod m4_cmd;
+mod m5_cmd;
+mod m6_cmd;
 mod tools_cmd;
 mod vaults_cmd;
 
@@ -17,6 +19,11 @@ use m4_cmd::{
     CacheCommands, ConfigCommands, ExportArgs, ShellCommands, WorkspaceCommands, handle_cache_cmd,
     handle_config_cmd, handle_export_cmd, handle_shell_cmd, handle_workspace_cmd,
 };
+use m5_cmd::{
+    InventoryCommands, ProjectInventoryBridge, RemoteCommands, TrustCommands, handle_inventory_cmd,
+    handle_remote_cmd, handle_trust_cmd, is_strict_trust,
+};
+use m6_cmd::{ScheduleCommands, ScheduleCtx, handle_schedule_cmd};
 use tools_cmd::{
     RuntimeCommands, ToolCommands, ToolUseArgs, handle_runtime_cmd, handle_tool_cmd,
     handle_tool_use,
@@ -25,7 +32,7 @@ use vaelhearth_core::{
     DEFAULT_CONTEXT, Diagnostic, DiagnosticCategory, known_contexts, plan_job, plan_task,
     resolve_task_definition,
 };
-use vaelhearth_policy::{CapabilityPolicy, SecretRedactor};
+use vaelhearth_policy::{SecretRedactor, TrustStore};
 use vaelhearth_runtime::{
     ExecutionOptions, TaskCancellation, execute_ad_hoc, execute_job_plan, execute_task_plan,
     inspect_project, load_project, resolve_environment, validate_project,
@@ -70,6 +77,9 @@ struct Cli {
 
     #[arg(long = "no-cache", global = true)]
     no_cache: bool,
+
+    #[arg(long = "strict-trust", global = true)]
+    strict_trust: bool,
 
     #[command(subcommand)]
     command: Commands,
@@ -150,6 +160,26 @@ enum Commands {
         #[command(subcommand)]
         sub: CacheCommands,
     },
+    /// Manage project trust and host SSH capability grants
+    Trust {
+        #[command(subcommand)]
+        sub: TrustCommands,
+    },
+    /// Inspect configured host & group inventory
+    Inventory {
+        #[command(subcommand)]
+        sub: InventoryCommands,
+    },
+    /// Manage commit-pinned remote module cache
+    Remote {
+        #[command(subcommand)]
+        sub: RemoteCommands,
+    },
+    /// Inspect, validate, run, and export scheduled tasks and jobs
+    Schedule {
+        #[command(subcommand)]
+        sub: ScheduleCommands,
+    },
     /// Inspect project contexts
     Context {
         #[command(subcommand)]
@@ -181,6 +211,8 @@ struct ExecArgs {
     dotenv: Vec<String>,
     #[arg(short = 'e', long = "env")]
     env: Vec<String>,
+    #[arg(long = "cwd")]
+    cwd: Option<PathBuf>,
     #[arg(last = true, required = true)]
     argv: Vec<String>,
 }
@@ -195,6 +227,10 @@ struct TaskRunArgs {
     inputs: Vec<String>,
     #[arg(long = "dry-run")]
     dry_run: bool,
+    #[arg(short = 'F', long = "force")]
+    force: bool,
+    #[arg(long = "cwd")]
+    cwd: Option<PathBuf>,
     name: String,
     #[arg(last = true)]
     args: Vec<String>,
@@ -225,6 +261,10 @@ struct JobRunArgs {
     env: Vec<String>,
     #[arg(long = "dry-run")]
     dry_run: bool,
+    #[arg(short = 'F', long = "force")]
+    force: bool,
+    #[arg(long = "cwd")]
+    cwd: Option<PathBuf>,
     name: String,
     #[arg(last = true)]
     args: Vec<String>,
@@ -387,7 +427,9 @@ fn dispatch(cli: Cli, cancellation: &TaskCancellation) -> Result<i32, Diagnostic
                 &redactor,
                 Some(&secret_fn),
             )?;
-            execute_ad_hoc(&args.argv, &cwd, &resolved.values)
+            let exec_cwd =
+                resolve_optional_cwd(&cwd, args.cwd.as_deref()).unwrap_or_else(|| cwd.clone());
+            execute_ad_hoc(&args.argv, &exec_cwd, &resolved.values)
         }
         Commands::Run(args)
         | Commands::Task {
@@ -397,6 +439,7 @@ fn dispatch(cli: Cli, cancellation: &TaskCancellation) -> Result<i32, Diagnostic
             &cwd,
             &active_ctx,
             !cli.no_cache,
+            is_strict_trust(cli.strict_trust),
             cli.format,
             &args,
             cancellation,
@@ -552,7 +595,9 @@ fn dispatch(cli: Cli, cancellation: &TaskCancellation) -> Result<i32, Diagnostic
                     let inputs = BTreeMap::new();
                     let plan = plan_job(&loaded.project, &args.name, &active_ctx)?;
                     let redactor = SecretRedactor::new();
-                    let policy = CapabilityPolicy::AllowAll;
+                    let strict = is_strict_trust(cli.strict_trust);
+                    let trust = TrustStore::new(None);
+                    let policy = trust.policy_for(&loaded.discovered.root, strict)?;
                     let tool_mgr = ToolManager::new(&loaded.discovered.root, None);
                     let tool_bins = tool_mgr.activated_bin_dirs(&loaded.project);
                     let tool_bridge =
@@ -567,11 +612,22 @@ fn dispatch(cli: Cli, cancellation: &TaskCancellation) -> Result<i32, Diagnostic
                         redactor.clone(),
                         policy.clone(),
                     );
+                    let inv_bridge = ProjectInventoryBridge::new(
+                        loaded.discovered.root.clone(),
+                        loaded.project.clone(),
+                        trust,
+                        strict,
+                        Arc::clone(&vault_mgr),
+                        redactor.clone(),
+                    );
+                    let job_cwd_override = resolve_optional_cwd(&cwd, args.cwd.as_deref());
                     let exec_opts = ExecutionOptions {
                         project_root: &loaded.discovered.root,
                         entry_path: &loaded.discovered.entry,
                         context: &active_ctx,
                         dry_run: args.dry_run,
+                        force: args.force,
+                        cwd_override: job_cwd_override.as_deref(),
                         cancellation,
                         policy: &policy,
                         redactor: &redactor,
@@ -582,6 +638,7 @@ fn dispatch(cli: Cli, cancellation: &TaskCancellation) -> Result<i32, Diagnostic
                         tool_bin_dirs: &tool_bins,
                         tool_bridge: Some(tool_bridge),
                         vault_bridge: Some(vault_bridge),
+                        inventory_bridge: Some(inv_bridge),
                         secret_resolver: Some(&resolver),
                         stdout: None,
                         stderr: None,
@@ -651,6 +708,42 @@ fn dispatch(cli: Cli, cancellation: &TaskCancellation) -> Result<i32, Diagnostic
             &args,
         ),
         Commands::Cache { sub } => handle_cache_cmd(cli.format, sub),
+        Commands::Trust { sub } => handle_trust_cmd(
+            cli.project.as_deref(),
+            &cwd,
+            is_strict_trust(cli.strict_trust),
+            cli.format,
+            sub,
+        ),
+        Commands::Inventory { sub } => handle_inventory_cmd(
+            cli.project.as_deref(),
+            &cwd,
+            &active_ctx,
+            !cli.no_cache,
+            cli.format,
+            sub,
+        ),
+        Commands::Remote { sub } => handle_remote_cmd(
+            cli.project.as_deref(),
+            &cwd,
+            &active_ctx,
+            !cli.no_cache,
+            cli.format,
+            is_strict_trust(cli.strict_trust),
+            sub,
+        ),
+        Commands::Schedule { sub } => handle_schedule_cmd(
+            &ScheduleCtx {
+                explicit_project: cli.project.as_deref(),
+                cwd: &cwd,
+                active_ctx: &active_ctx,
+                use_cache: !cli.no_cache,
+                strict_trust: is_strict_trust(cli.strict_trust),
+                format: cli.format,
+                cancellation,
+            },
+            sub,
+        ),
         Commands::Context { sub } => {
             let loaded = load_project(
                 cli.project.as_deref(),
@@ -722,6 +815,8 @@ fn dispatch(cli: Cli, cancellation: &TaskCancellation) -> Result<i32, Diagnostic
                 env: Vec::new(),
                 inputs: Vec::new(),
                 dry_run: false,
+                force: false,
+                cwd: None,
                 name: task_name,
                 args: passthrough,
             };
@@ -730,6 +825,7 @@ fn dispatch(cli: Cli, cancellation: &TaskCancellation) -> Result<i32, Diagnostic
                 &cwd,
                 &active_ctx,
                 !cli.no_cache,
+                is_strict_trust(cli.strict_trust),
                 cli.format,
                 &args,
                 cancellation,
@@ -738,11 +834,23 @@ fn dispatch(cli: Cli, cancellation: &TaskCancellation) -> Result<i32, Diagnostic
     }
 }
 
+fn resolve_optional_cwd(base: &Path, override_dir: Option<&Path>) -> Option<PathBuf> {
+    override_dir.map(|p| {
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            base.join(p)
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_task_cmd(
     explicit_project: Option<&Path>,
     cwd: &Path,
     active_ctx: &str,
     use_cache: bool,
+    strict: bool,
     format: OutputFormat,
     args: &TaskRunArgs,
     cancellation: &TaskCancellation,
@@ -752,7 +860,8 @@ fn run_task_cmd(
     let inputs = parse_kv_pairs(&args.inputs, "--input")?;
     let plan = plan_task(&loaded.project, &args.name, active_ctx)?;
     let redactor = SecretRedactor::new();
-    let policy = CapabilityPolicy::AllowAll;
+    let trust = TrustStore::new(None);
+    let policy = trust.policy_for(&loaded.discovered.root, strict)?;
     let tool_mgr = ToolManager::new(&loaded.discovered.root, None);
     let tool_bins = tool_mgr.activated_bin_dirs(&loaded.project);
     let tool_bridge = ToolBridgeImpl::new(tool_mgr, loaded.project.clone(), policy.clone());
@@ -763,11 +872,22 @@ fn run_task_cmd(
     let resolver = |uri: &str| vault_mgr.get_uri(uri, &redactor);
     let vault_bridge =
         VaultBridgeImpl::new(Arc::clone(&vault_mgr), redactor.clone(), policy.clone());
+    let inv_bridge = ProjectInventoryBridge::new(
+        loaded.discovered.root.clone(),
+        loaded.project.clone(),
+        trust,
+        strict,
+        Arc::clone(&vault_mgr),
+        redactor.clone(),
+    );
+    let task_cwd_override = resolve_optional_cwd(cwd, args.cwd.as_deref());
     let exec_opts = ExecutionOptions {
         project_root: &loaded.discovered.root,
         entry_path: &loaded.discovered.entry,
         context: active_ctx,
         dry_run: args.dry_run,
+        force: args.force,
+        cwd_override: task_cwd_override.as_deref(),
         cancellation,
         policy: &policy,
         redactor: &redactor,
@@ -778,6 +898,7 @@ fn run_task_cmd(
         tool_bin_dirs: &tool_bins,
         tool_bridge: Some(tool_bridge),
         vault_bridge: Some(vault_bridge),
+        inventory_bridge: Some(inv_bridge),
         secret_resolver: Some(&resolver),
         stdout: None,
         stderr: None,

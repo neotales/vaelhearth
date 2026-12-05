@@ -172,6 +172,15 @@ pub fn resolve_task_definition(project: &Project, key: &str) -> Result<TaskDefin
         if part.force.is_some() {
             merged.force.clone_from(&part.force);
         }
+        if part.timeout.is_some() {
+            merged.timeout = part.timeout;
+        }
+        if part.allow_failure {
+            merged.allow_failure = true;
+        }
+        if part.schedule.is_some() {
+            merged.schedule.clone_from(&part.schedule);
+        }
         merged.needs.extend(part.needs.iter().cloned());
         merged
             .hooks

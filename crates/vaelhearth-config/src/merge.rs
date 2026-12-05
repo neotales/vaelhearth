@@ -35,6 +35,19 @@ pub fn merge_projects(mut base: Project, overlay: Project) -> Project {
             base.vaults.push(vault);
         }
     }
+    for (k, h) in overlay.inventory.hosts {
+        base.inventory.hosts.insert(k, h);
+    }
+    for (k, g) in overlay.inventory.groups {
+        base.inventory.groups.insert(k, g);
+    }
+    for remote in overlay.remotes {
+        if let Some(existing) = base.remotes.iter_mut().find(|r| r.name == remote.name) {
+            *existing = remote;
+        } else {
+            base.remotes.push(remote);
+        }
+    }
     for (k, v) in overlay.tasks {
         base.tasks.insert(k, v);
     }

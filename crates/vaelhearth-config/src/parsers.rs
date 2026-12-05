@@ -7,9 +7,10 @@ use indexmap::IndexMap;
 use serde::Deserialize;
 use vaelhearth_core::{
     Diagnostic, DiagnosticCategory, DotenvImport, EntryFilter, EnvironmentEntry, FORMAT_VERSION,
-    JobDefinition, PathOperation, Project, SourceSpan, StepDefinition, TaskAction, TaskDefinition,
-    TaskHooks, TaskOutput, TaskParameter, TaskParameterType, ToolDeclaration, ToolScope,
-    VaultDeclaration, WorkspaceConfig,
+    InventoryConfig, InventoryHost, JobDefinition, PathOperation, Project, RemoteModuleSpec,
+    ScheduleSpec, SourceSpan, StepDefinition, TaskAction, TaskDefinition, TaskHooks, TaskOutput,
+    TaskParameter, TaskParameterType, ToolDeclaration, ToolScope, VaultDeclaration,
+    WorkspaceConfig,
 };
 
 use crate::discovery::ConfigFormat;
@@ -31,6 +32,10 @@ struct RawProject {
     tools: Vec<RawTool>,
     #[serde(default)]
     vaults: Vec<RawVault>,
+    #[serde(default)]
+    inventory: RawInventory,
+    #[serde(default)]
+    remotes: Vec<RawRemote>,
     #[serde(default)]
     tasks: IndexMap<String, RawTask>,
     #[serde(default)]
@@ -183,7 +188,88 @@ struct RawTask {
     #[serde(default)]
     force: Option<String>,
     #[serde(default)]
+    timeout: Option<u64>,
+    #[serde(default, alias = "continue_on_error")]
+    allow_failure: bool,
+    #[serde(default, alias = "cron")]
+    schedule: Option<RawSchedule>,
+    #[serde(default)]
     capabilities: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RawSchedule {
+    Cron(String),
+    Detailed(Box<RawScheduleDetailed>),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawScheduleDetailed {
+    cron: String,
+    #[serde(default)]
+    timezone: Option<String>,
+    #[serde(default = "default_enabled_true")]
+    enabled: bool,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    env: IndexMap<String, String>,
+}
+
+const fn default_enabled_true() -> bool {
+    true
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawInventory {
+    #[serde(default)]
+    hosts: IndexMap<String, RawInventoryHost>,
+    #[serde(default)]
+    groups: IndexMap<String, Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawInventoryHost {
+    host: String,
+    #[serde(default = "default_port_22")]
+    port: u16,
+    username: String,
+    #[serde(default)]
+    password: Option<String>,
+    #[serde(default)]
+    private_key: Option<String>,
+    #[serde(default)]
+    passphrase: Option<String>,
+    #[serde(default)]
+    known_hosts: Option<String>,
+    #[serde(default)]
+    host_key: Option<String>,
+    #[serde(default)]
+    agent: bool,
+    #[serde(default)]
+    groups: Vec<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    vars: IndexMap<String, String>,
+}
+
+const fn default_port_22() -> u16 {
+    22
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRemote {
+    name: String,
+    url: String,
+    commit: String,
+    #[serde(default)]
+    subdir: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -223,6 +309,8 @@ struct RawJob {
     if_condition: Option<String>,
     #[serde(default)]
     cwd: Option<String>,
+    #[serde(default, alias = "cron")]
+    schedule: Option<RawSchedule>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -255,6 +343,10 @@ struct RawStepDetailed {
     if_condition: Option<String>,
     #[serde(default)]
     force: Option<String>,
+    #[serde(default)]
+    timeout: Option<u64>,
+    #[serde(default, alias = "continue_on_error")]
+    allow_failure: bool,
 }
 
 /// Parses a static configuration file (`.vaelenv`, YAML, TOML, JSON, JSONC).
@@ -462,6 +554,18 @@ fn normalize_raw(path: &Path, raw: RawProject) -> Result<Project, Diagnostic> {
         })
         .collect();
 
+    let inventory = normalize_inventory(raw.inventory, &source_path);
+    let remotes = raw
+        .remotes
+        .into_iter()
+        .map(|r| RemoteModuleSpec {
+            name: r.name,
+            url: r.url,
+            commit: r.commit,
+            subdir: r.subdir,
+            source: SourceSpan::new(source_path.clone(), 1, 1),
+        })
+        .collect();
     let tasks = normalize_tasks(raw.tasks, &source_path)?;
     let jobs = normalize_jobs(raw.jobs, &source_path)?;
 
@@ -474,9 +578,61 @@ fn normalize_raw(path: &Path, raw: RawProject) -> Result<Project, Diagnostic> {
         path: path_ops,
         tools,
         vaults,
+        inventory,
+        remotes,
         tasks,
         jobs,
         workspace: raw.workspace,
+    })
+}
+
+fn normalize_inventory(raw: RawInventory, source_path: &str) -> InventoryConfig {
+    let mut hosts = IndexMap::new();
+    for (name, h) in raw.hosts {
+        hosts.insert(
+            name.clone(),
+            InventoryHost {
+                name,
+                host: h.host,
+                port: h.port,
+                username: h.username,
+                password: h.password,
+                private_key: h.private_key,
+                passphrase: h.passphrase,
+                known_hosts: h.known_hosts,
+                host_key: h.host_key,
+                agent: h.agent,
+                groups: h.groups,
+                tags: h.tags,
+                vars: h.vars,
+                source: SourceSpan::new(source_path, 1, 1),
+            },
+        );
+    }
+    InventoryConfig {
+        hosts,
+        groups: raw.groups,
+    }
+}
+
+fn normalize_schedule(raw: Option<RawSchedule>, source_path: &str) -> Option<ScheduleSpec> {
+    raw.map(|s| match s {
+        RawSchedule::Cron(cron) => ScheduleSpec {
+            cron,
+            timezone: None,
+            enabled: true,
+            args: Vec::new(),
+            env: IndexMap::new(),
+            source: SourceSpan::new(source_path, 1, 1),
+        },
+        RawSchedule::Detailed(d) => ScheduleSpec {
+            cron: d.cron,
+            timezone: d.timezone,
+            enabled: d.enabled,
+            args: d.args,
+            env: d.env,
+            source: SourceSpan::new(source_path, 1, 1),
+        },
     })
 }
 
@@ -630,6 +786,9 @@ fn normalize_tasks(
                 outputs: t.outputs,
                 if_condition: t.if_condition,
                 force: t.force,
+                timeout: t.timeout,
+                allow_failure: t.allow_failure,
+                schedule: normalize_schedule(t.schedule, source_path),
                 capabilities: t.capabilities,
                 source: SourceSpan::new(source_path, 1, 1),
             },
@@ -682,6 +841,8 @@ fn normalize_jobs(
                         cwd: s.cwd,
                         if_condition: s.if_condition,
                         force: s.force,
+                        timeout: s.timeout,
+                        allow_failure: s.allow_failure,
                         js_handler: false,
                     });
                 }
@@ -704,6 +865,7 @@ fn normalize_jobs(
                     .collect(),
                 if_condition: j.if_condition,
                 cwd: j.cwd,
+                schedule: normalize_schedule(j.schedule, source_path),
                 source: SourceSpan::new(source_path, 1, 1),
             },
         );

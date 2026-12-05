@@ -20,8 +20,8 @@ use vaeljs_module_policy::{ModuleFormat, is_path_specifier, module_format};
 
 use crate::builtins::{find_builtin, install_builtins};
 use crate::host::{
-    HostContext, HostRegistry, INTERNAL_MODULES_KEY, StreamSink, ToolHostBridge, VaultHostBridge,
-    build_esm_wrapper,
+    HostContext, HostRegistry, INTERNAL_MODULES_KEY, InventoryHostBridge, ProjectScheduleInfo,
+    StreamSink, ToolHostBridge, VaultHostBridge, build_esm_wrapper,
 };
 use crate::modules::register_default_modules;
 
@@ -39,6 +39,8 @@ pub struct VaelJsOptions {
     pub stderr: Option<StreamSink>,
     pub tool_bridge: Option<Arc<dyn ToolHostBridge>>,
     pub vault_bridge: Option<Arc<dyn VaultHostBridge>>,
+    pub inventory_bridge: Option<Arc<dyn InventoryHostBridge>>,
+    pub schedules: Vec<ProjectScheduleInfo>,
 }
 
 impl VaelJsOptions {
@@ -315,6 +317,9 @@ where
         stderr: options.stderr,
         tool_bridge: options.tool_bridge,
         vault_bridge: options.vault_bridge,
+        inventory_bridge: options.inventory_bridge,
+        schedules: options.schedules,
+        ssh_state: Rc::new(RefCell::new(vaeljs_std::ssh::SshState::new())),
         loaded_files: Rc::clone(&loaded_files),
         evaluated_project: Rc::new(RefCell::new(None)),
         registered_task_handlers: Rc::new(RefCell::new(BTreeMap::new())),

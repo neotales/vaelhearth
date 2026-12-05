@@ -3,8 +3,8 @@
 use indexmap::IndexMap;
 use serde::Serialize;
 use vaelhearth_core::{
-    Diagnostic, DiagnosticCategory, DotenvImport, PathOperation, Project, ToolDeclaration,
-    VaultDeclaration, WorkspaceConfig,
+    Diagnostic, DiagnosticCategory, DotenvImport, PathOperation, Project, RemoteModuleSpec,
+    ToolDeclaration, VaultDeclaration, WorkspaceConfig,
 };
 
 /// Output formats supported by `vh export` and static `.vaelenv.ts` caching.
@@ -58,6 +58,8 @@ struct ExportManifest<'a> {
     tools: &'a [ToolDeclaration],
     #[serde(skip_serializing_if = "slice_is_empty")]
     vaults: &'a [VaultDeclaration],
+    #[serde(skip_serializing_if = "slice_is_empty")]
+    remotes: &'a [RemoteModuleSpec],
     #[serde(skip_serializing_if = "IndexMap::is_empty")]
     tasks: IndexMap<&'a str, ExportTask<'a>>,
     #[serde(skip_serializing_if = "IndexMap::is_empty")]
@@ -238,6 +240,7 @@ fn build_export_manifest(project: &Project) -> ExportManifest<'_> {
         path,
         tools: &project.tools,
         vaults: &project.vaults,
+        remotes: &project.remotes,
         tasks,
         jobs,
         workspace: &project.workspace,

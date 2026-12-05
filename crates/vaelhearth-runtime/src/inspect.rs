@@ -5,8 +5,8 @@ use std::path::Path;
 
 use serde::Serialize;
 use vaelhearth_core::{
-    DEFAULT_CONTEXT, Diagnostic, Project, SourceSpan, known_contexts, plan_job, plan_task,
-    resolve_task_definition,
+    CronExpr, DEFAULT_CONTEXT, Diagnostic, Project, SourceSpan, known_contexts, plan_job,
+    plan_task, resolve_task_definition,
 };
 use vaelhearth_policy::{REDACTED_PLACEHOLDER, SecretRedactor};
 
@@ -70,6 +70,11 @@ pub fn validate_project(project: &Project, context: &str) -> ValidationReport {
     for key in project.tasks.keys() {
         match resolve_task_definition(project, key) {
             Ok(def) => {
+                if let Some(sched) = &def.schedule
+                    && let Err(diag) = CronExpr::parse(&sched.cron)
+                {
+                    diagnostics.push(diag.at(def.source));
+                }
                 if !def.template
                     && let Err(diag) = plan_task(project, key, effective_context)
                 {
@@ -80,7 +85,12 @@ pub fn validate_project(project: &Project, context: &str) -> ValidationReport {
         }
     }
 
-    for key in project.jobs.keys() {
+    for (key, job) in &project.jobs {
+        if let Some(sched) = &job.schedule
+            && let Err(diag) = CronExpr::parse(&sched.cron)
+        {
+            diagnostics.push(diag.at(job.source.clone()));
+        }
         if let Err(diag) = plan_job(project, key, effective_context) {
             diagnostics.push(diag);
         }

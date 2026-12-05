@@ -5,9 +5,9 @@ use std::rc::Rc;
 use indexmap::IndexMap;
 use rquickjs::{Ctx, Function, Object, Persistent, Result, Value};
 use vaelhearth_core::{
-    DotenvImport, EntryFilter, EnvironmentEntry, FORMAT_VERSION, JobDefinition, PathOperation,
-    Project, SourceSpan, StepDefinition, TaskAction, TaskDefinition, TaskHooks, ToolDeclaration,
-    ToolScope, VaultDeclaration, WorkspaceConfig,
+    DotenvImport, EntryFilter, EnvironmentEntry, FORMAT_VERSION, InventoryHost, JobDefinition,
+    PathOperation, Project, RemoteModuleSpec, ScheduleSpec, SourceSpan, StepDefinition, TaskAction,
+    TaskDefinition, TaskHooks, ToolDeclaration, ToolScope, VaultDeclaration, WorkspaceConfig,
 };
 
 use crate::host::{HostContext, HostModule, throw_js_error};
@@ -126,6 +126,7 @@ pub(crate) fn ingest_project_object<'js>(
     ingest_dotenv_section(ctx, config, &mut project)?;
     ingest_path_section(config, &mut project)?;
     ingest_tools_and_vaults(ctx, config, &mut project)?;
+    ingest_inventory_and_remotes(ctx, config, &mut project)?;
 
     if let Ok(Some(ws_obj)) = config.get::<_, Option<Object<'js>>>("workspace") {
         project.workspace = WorkspaceConfig {
@@ -388,9 +389,136 @@ pub(crate) fn parse_task_object<'js>(
         outputs: IndexMap::new(),
         if_condition: task_obj.get("if").unwrap_or(None),
         force: task_obj.get("force").unwrap_or(None),
+        timeout: task_obj.get::<_, Option<u64>>("timeout").unwrap_or(None),
+        allow_failure: task_obj
+            .get::<_, Option<bool>>("allowFailure")
+            .unwrap_or(None)
+            .or_else(|| {
+                task_obj
+                    .get::<_, Option<bool>>("allow_failure")
+                    .unwrap_or(None)
+            })
+            .unwrap_or(false),
+        schedule: parse_js_schedule(task_obj),
         capabilities: task_obj.get("capabilities").unwrap_or_default(),
         source: SourceSpan::new("vaelenv.ts", 1, 1),
     })
+}
+
+fn parse_js_schedule<'js>(obj: &Object<'js>) -> Option<ScheduleSpec> {
+    let val: Value<'js> = obj
+        .get::<_, Option<Value<'js>>>("schedule")
+        .unwrap_or(None)
+        .or_else(|| obj.get::<_, Option<Value<'js>>>("cron").unwrap_or(None))?;
+    if let Some(s) = val.as_string() {
+        let cron = s.to_string().ok()?;
+        return Some(ScheduleSpec {
+            cron,
+            timezone: None,
+            enabled: true,
+            args: Vec::new(),
+            env: IndexMap::new(),
+            source: SourceSpan::new("vaelenv.ts", 1, 1),
+        });
+    }
+    let detail = val.as_object()?;
+    let cron: String = detail.get("cron").ok()?;
+    let mut env = IndexMap::new();
+    if let Ok(Some(env_obj)) = detail.get::<_, Option<Object<'js>>>("env") {
+        for (k, v) in env_obj.props::<String, String>().flatten() {
+            env.insert(k, v);
+        }
+    }
+    Some(ScheduleSpec {
+        cron,
+        timezone: detail.get("timezone").unwrap_or(None),
+        enabled: detail.get("enabled").unwrap_or(true),
+        args: detail.get("args").unwrap_or_default(),
+        env,
+        source: SourceSpan::new("vaelenv.ts", 1, 1),
+    })
+}
+
+fn ingest_inventory_and_remotes<'js>(
+    ctx: &Ctx<'js>,
+    config: &Object<'js>,
+    project: &mut Project,
+) -> Result<()> {
+    if let Ok(Some(inv_obj)) = config.get::<_, Option<Object<'js>>>("inventory") {
+        if let Ok(Some(hosts_obj)) = inv_obj.get::<_, Option<Object<'js>>>("hosts") {
+            for prop in hosts_obj.props::<String, Object<'js>>() {
+                let (name, h) = prop?;
+                let host: String = h.get("host").map_err(|_| {
+                    throw_js_error(ctx, "VH_TS_CONFIG", "inventory host requires `host`")
+                })?;
+                let username: String = h.get("username").map_err(|_| {
+                    throw_js_error(ctx, "VH_TS_CONFIG", "inventory host requires `username`")
+                })?;
+                let mut vars = IndexMap::new();
+                if let Ok(Some(vars_obj)) = h.get::<_, Option<Object<'js>>>("vars") {
+                    for (k, v) in vars_obj.props::<String, String>().flatten() {
+                        vars.insert(k, v);
+                    }
+                }
+                project.inventory.hosts.insert(
+                    name.clone(),
+                    InventoryHost {
+                        name,
+                        host,
+                        port: h.get("port").unwrap_or(22),
+                        username,
+                        password: h.get("password").unwrap_or(None),
+                        private_key: h
+                            .get::<_, Option<String>>("privateKey")
+                            .unwrap_or(None)
+                            .or_else(|| h.get("private_key").unwrap_or(None)),
+                        passphrase: h.get("passphrase").unwrap_or(None),
+                        known_hosts: h
+                            .get::<_, Option<String>>("knownHosts")
+                            .unwrap_or(None)
+                            .or_else(|| h.get("known_hosts").unwrap_or(None)),
+                        host_key: h
+                            .get::<_, Option<String>>("hostKey")
+                            .unwrap_or(None)
+                            .or_else(|| h.get("host_key").unwrap_or(None)),
+                        agent: h.get("agent").unwrap_or(false),
+                        groups: h.get("groups").unwrap_or_default(),
+                        tags: h.get("tags").unwrap_or_default(),
+                        vars,
+                        source: SourceSpan::new("vaelenv.ts", 1, 1),
+                    },
+                );
+            }
+        }
+        if let Ok(Some(groups_obj)) = inv_obj.get::<_, Option<Object<'js>>>("groups") {
+            for prop in groups_obj.props::<String, Vec<String>>() {
+                let (g, list) = prop?;
+                project.inventory.groups.insert(g, list);
+            }
+        }
+    }
+    if let Ok(Some(rem_arr)) = config.get::<_, Option<rquickjs::Array<'js>>>("remotes") {
+        for item in rem_arr.iter::<Object<'js>>() {
+            let item = item?;
+            let name: String = item
+                .get("name")
+                .map_err(|_| throw_js_error(ctx, "VH_TS_CONFIG", "remote entry requires `name`"))?;
+            let url: String = item
+                .get("url")
+                .map_err(|_| throw_js_error(ctx, "VH_TS_CONFIG", "remote entry requires `url`"))?;
+            let commit: String = item.get("commit").map_err(|_| {
+                throw_js_error(ctx, "VH_TS_CONFIG", "remote entry requires `commit`")
+            })?;
+            project.remotes.push(RemoteModuleSpec {
+                name,
+                url,
+                commit,
+                subdir: item.get("subdir").unwrap_or(None),
+                source: SourceSpan::new("vaelenv.ts", 1, 1),
+            });
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn parse_job_object<'js>(
@@ -448,6 +576,16 @@ pub(crate) fn parse_job_object<'js>(
                     cwd: s_obj.get("cwd").unwrap_or(None),
                     if_condition: s_obj.get("if").unwrap_or(None),
                     force: s_obj.get("force").unwrap_or(None),
+                    timeout: s_obj.get::<_, Option<u64>>("timeout").unwrap_or(None),
+                    allow_failure: s_obj
+                        .get::<_, Option<bool>>("allowFailure")
+                        .unwrap_or(None)
+                        .or_else(|| {
+                            s_obj
+                                .get::<_, Option<bool>>("allow_failure")
+                                .unwrap_or(None)
+                        })
+                        .unwrap_or(false),
                     js_handler,
                 });
             }
@@ -472,6 +610,7 @@ pub(crate) fn parse_job_object<'js>(
         dotenv: Vec::new(),
         if_condition: job_obj.get("if").unwrap_or(None),
         cwd: job_obj.get("cwd").unwrap_or(None),
+        schedule: parse_js_schedule(job_obj),
         source: SourceSpan::new("vaelenv.ts", 1, 1),
     })
 }

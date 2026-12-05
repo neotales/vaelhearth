@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Vaelhearth Schedule List v1",
+  "type": "object",
+  "required": ["schema_version", "schedules"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "schedules": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "kind", "cron", "enabled"],
+        "properties": {
+          "name": { "type": "string" },
+          "kind": { "type": "string", "enum": ["task", "job"] },
+          "cron": { "type": "string" },
+          "timezone": { "type": ["string", "null"] },
+          "enabled": { "type": "boolean" }
+        }
+      }
+    }
+  }
+}

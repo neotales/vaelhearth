@@ -301,6 +301,12 @@ pub struct TaskDefinition {
     pub if_condition: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub force: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<u64>,
+    #[serde(default)]
+    pub allow_failure: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<ScheduleSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<String>,
     #[serde(default)]
@@ -328,6 +334,10 @@ pub struct StepDefinition {
     pub if_condition: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub force: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<u64>,
+    #[serde(default)]
+    pub allow_failure: bool,
     #[serde(default)]
     pub js_handler: bool,
 }
@@ -355,6 +365,79 @@ pub struct JobDefinition {
     pub if_condition: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<ScheduleSpec>,
+    #[serde(default)]
+    pub source: SourceSpan,
+}
+
+/// First-class cron/interval schedule attached to a task or job.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ScheduleSpec {
+    pub cron: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub env: IndexMap<String, String>,
+    #[serde(default)]
+    pub source: SourceSpan,
+}
+
+/// One managed host inside `inventory:`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct InventoryHost {
+    pub name: String,
+    pub host: String,
+    #[serde(default = "default_ssh_port")]
+    pub port: u16,
+    pub username: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passphrase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known_hosts: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_key: Option<String>,
+    #[serde(default)]
+    pub agent: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub vars: IndexMap<String, String>,
+    #[serde(default)]
+    pub source: SourceSpan,
+}
+
+const fn default_ssh_port() -> u16 {
+    22
+}
+
+/// Project host & group inventory for `vh inventory` and `vael:inventory`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct InventoryConfig {
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub hosts: IndexMap<String, InventoryHost>,
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub groups: IndexMap<String, Vec<String>>,
+}
+
+/// Content-addressed commit-pinned remote module/package specification.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RemoteModuleSpec {
+    pub name: String,
+    pub url: String,
+    pub commit: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subdir: Option<String>,
     #[serde(default)]
     pub source: SourceSpan,
 }
@@ -377,6 +460,10 @@ pub struct Project {
     pub tools: Vec<ToolDeclaration>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vaults: Vec<VaultDeclaration>,
+    #[serde(default)]
+    pub inventory: InventoryConfig,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remotes: Vec<RemoteModuleSpec>,
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub tasks: IndexMap<String, TaskDefinition>,
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]

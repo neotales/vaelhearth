@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Vaelhearth Inventory List v1",
+  "type": "object",
+  "required": ["schema_version", "hosts", "groups"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "hosts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "host", "port", "username"],
+        "properties": {
+          "name": { "type": "string" },
+          "host": { "type": "string" },
+          "port": { "type": "integer" },
+          "username": { "type": "string" },
+          "groups": { "type": "array", "items": { "type": "string" } },
+          "tags": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    },
+    "groups": {
+      "type": "object",
+      "additionalProperties": { "type": "array", "items": { "type": "string" } }
+    }
+  }
+}

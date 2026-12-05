@@ -255,6 +255,11 @@ impl Parser<'_> {
             }
             Some(Token::Ident(ident)) => {
                 self.pos += 1;
+                if matches!(self.peek(), Some(Token::LParen))
+                    && matches!(self.tokens.get(self.pos + 1), Some(Token::RParen))
+                {
+                    self.pos += 2;
+                }
                 Ok(self.resolve_ident(&ident))
             }
             _ => Err(Diagnostic::new(
@@ -266,8 +271,17 @@ impl Parser<'_> {
     }
 
     fn resolve_ident(&self, ident: &str) -> Value {
+        if ident == "always" {
+            return Value::Bool(true);
+        }
+        if ident == "failure" {
+            return Value::Bool(!self.ctx.success());
+        }
         if ident == "success" {
             return Value::Bool(self.ctx.success());
+        }
+        if ident == "os" {
+            return Value::Str(std::env::consts::OS.to_owned());
         }
         if ident == "context" {
             return Value::Str(self.ctx.context.to_owned());
@@ -337,6 +351,17 @@ pub fn evaluate_predicate(expr: &str, ctx: &PredicateContext<'_>) -> Result<bool
     Ok(val.as_bool())
 }
 
+/// Returns true if `expr` references `always` or `failure` (so a job step may run after prior failure).
+#[must_use]
+pub fn predicate_mentions_always_or_failure(expr: &str) -> bool {
+    let Ok(tokens) = tokenize(expr) else {
+        return false;
+    };
+    tokens
+        .iter()
+        .any(|tok| matches!(tok, Token::Ident(name) if name == "always" || name == "failure"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -366,11 +391,14 @@ mod tests {
 
         assert!(
             evaluate_predicate(
-                "success && context == 'prod' && env.CI == true && outputs.prep.ready == 'yes' && args.0 == '--release'",
+                "success && success() && always && always() && !failure && !failure() && context == 'prod' && env.CI == true && outputs.prep.ready == 'yes' && args.0 == '--release'",
                 &ctx
             )
             .unwrap()
         );
         assert!(!evaluate_predicate("!success || inputs.target == 'macos'", &ctx).unwrap());
+        assert!(predicate_mentions_always_or_failure("always"));
+        assert!(predicate_mentions_always_or_failure("failure()"));
+        assert!(!predicate_mentions_always_or_failure("success"));
     }
 }
