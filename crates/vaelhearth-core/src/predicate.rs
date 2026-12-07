@@ -15,6 +15,8 @@ pub struct PredicateContext<'a> {
     pub environment: &'a IndexMap<String, String>,
     pub context: &'a str,
     pub inputs: &'a BTreeMap<String, String>,
+    pub matrix: &'a BTreeMap<String, String>,
+    pub state: &'a BTreeMap<String, String>,
     pub outcomes: &'a BTreeMap<String, TaskOutcome>,
     pub outputs: &'a BTreeMap<String, BTreeMap<String, String>>,
     pub args: &'a [String],
@@ -301,6 +303,12 @@ impl Parser<'_> {
         if let Some(key) = ident.strip_prefix("inputs.") {
             return Value::Str(self.ctx.inputs.get(key).cloned().unwrap_or_default());
         }
+        if let Some(key) = ident.strip_prefix("matrix.") {
+            return Value::Str(self.ctx.matrix.get(key).cloned().unwrap_or_default());
+        }
+        if let Some(key) = ident.strip_prefix("state.") {
+            return Value::Str(self.ctx.state.get(key).cloned().unwrap_or_default());
+        }
         if let Some(rest) = ident.strip_prefix("outputs.")
             && let Some((task, key)) = rest.split_once('.')
         {
@@ -379,11 +387,15 @@ mod tests {
         prep_out.insert("ready".into(), "yes".into());
         outputs.insert("prep".into(), prep_out);
         let args = vec!["--release".into()];
+        let matrix = BTreeMap::from([("os".into(), "linux".into())]);
+        let state = BTreeMap::from([("version".into(), "2".into())]);
 
         let ctx = PredicateContext {
             environment: &env,
             context: "prod",
             inputs: &inputs,
+            matrix: &matrix,
+            state: &state,
             outcomes: &outcomes,
             outputs: &outputs,
             args: &args,
@@ -391,7 +403,7 @@ mod tests {
 
         assert!(
             evaluate_predicate(
-                "success && success() && always && always() && !failure && !failure() && context == 'prod' && env.CI == true && outputs.prep.ready == 'yes' && args.0 == '--release'",
+                "success && success() && always && always() && !failure && !failure() && context == 'prod' && env.CI == true && outputs.prep.ready == 'yes' && matrix.os == 'linux' && state.version == '2' && args.0 == '--release'",
                 &ctx
             )
             .unwrap()

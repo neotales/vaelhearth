@@ -13,7 +13,7 @@ workspace = true
 
 [dependencies]
 vaelhearth-core.workspace = true
-vaelhearth-js.workspace = true
+vael-mod-vaults.workspace = true
 vaelhearth-policy.workspace = true
 neotales-age.workspace = true
 neotales-vaults-core.workspace = true

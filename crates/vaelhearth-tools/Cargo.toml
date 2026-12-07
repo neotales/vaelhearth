@@ -13,14 +13,22 @@ workspace = true
 
 [dependencies]
 vaelhearth-core.workspace = true
-vaelhearth-js.workspace = true
+vael-mod-ospm.workspace = true
 vaelhearth-policy.workspace = true
 hex.workspace = true
 neotales-exec.workspace = true
-neotales-ospm-archive.workspace = true
-neotales-ospm-release.workspace = true
+neotales-ospm-archives.workspace = true
+neotales-ospm-core.workspace = true
+neotales-ospm-lang-tools.workspace = true
+neotales-ospm-linux.workspace = true
+neotales-ospm-unix.workspace = true
+neotales-ospm-windows.workspace = true
+globset = "0.4"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 serde.workspace = true
 serde_json.workspace = true
+serde_yaml.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 url.workspace = true

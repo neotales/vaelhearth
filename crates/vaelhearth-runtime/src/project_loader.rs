@@ -11,7 +11,9 @@ use vaelhearth_config::{
     merge_projects, parse_static_file, resolve_explicit_entry,
 };
 use vaelhearth_core::{DEFAULT_CONTEXT, Diagnostic, DiagnosticCategory, FORMAT_VERSION, Project};
-use vaelhearth_js::{VaelJsOptions, eval_config_file};
+use vaelhearth_js::{JsModulePolicy, VaelJsOptions, eval_config_file};
+
+use crate::module_policy::{JsModulePolicyOverrides, resolve_js_module_policy};
 
 /// A fully loaded and composed project manifest ready for planning or execution.
 #[derive(Clone, Debug)]
@@ -27,6 +29,10 @@ struct CachedEvalManifest {
     os: String,
     arch: String,
     context: String,
+    #[serde(default)]
+    allow_npm: bool,
+    #[serde(default)]
+    allow_github: bool,
     inputs: BTreeMap<String, String>,
     project: Project,
 }
@@ -122,6 +128,29 @@ pub fn load_project(
     use_cache: bool,
     cache_dir_override: Option<&Path>,
 ) -> Result<LoadedProject, Diagnostic> {
+    load_project_with_policy(
+        explicit_path,
+        start_dir,
+        context,
+        use_cache,
+        cache_dir_override,
+        None,
+    )
+}
+
+/// Discovers, loads, and merges local overlays while applying explicit JS module policy overrides.
+///
+/// # Errors
+///
+/// Returns diagnostics on missing projects, parse/JS evaluation failures, or overlay traversal errors.
+pub fn load_project_with_policy(
+    explicit_path: Option<&Path>,
+    start_dir: &Path,
+    context: Option<&str>,
+    use_cache: bool,
+    cache_dir_override: Option<&Path>,
+    policy_overrides: Option<&JsModulePolicyOverrides>,
+) -> Result<LoadedProject, Diagnostic> {
     let env_project = std::env::var_os("VAELHEARTH_PROJECT").map(PathBuf::from);
     let discovered = if let Some(path) = explicit_path {
         resolve_explicit_entry(path)?
@@ -137,10 +166,19 @@ pub fn load_project(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| DEFAULT_CONTEXT.to_owned());
 
+    let module_policy = resolve_js_module_policy(
+        Some(&discovered.root),
+        policy_overrides.unwrap_or(&JsModulePolicyOverrides::default()),
+    );
+
     let (mut project, cache_hit) = match discovered.format {
-        ConfigFormat::ScriptTs | ConfigFormat::ScriptJs => {
-            load_ts_with_cache(&discovered, &active_ctx, use_cache, cache_dir_override)?
-        }
+        ConfigFormat::ScriptTs | ConfigFormat::ScriptJs => load_ts_with_cache(
+            &discovered,
+            &active_ctx,
+            use_cache,
+            cache_dir_override,
+            &module_policy,
+        )?,
         _ => (parse_static_file(&discovered.entry)?, false),
     };
 
@@ -161,30 +199,36 @@ fn load_ts_with_cache(
     active_ctx: &str,
     use_cache: bool,
     cache_dir_override: Option<&Path>,
+    module_policy: &JsModulePolicy,
 ) -> Result<(Project, bool), Diagnostic> {
     let cache_dir = cache_dir_override.map_or_else(eval_cache_dir, Path::to_path_buf);
-    let cache_file = cache_path_for_entry(&cache_dir, &discovered.entry, active_ctx);
+    let cache_file = cache_path_for_entry(&cache_dir, &discovered.entry, active_ctx, module_policy);
 
     if use_cache
         && cache_file.is_file()
         && let Ok(raw) = std::fs::read_to_string(&cache_file)
         && let Ok(cached) = serde_json::from_str::<CachedEvalManifest>(&raw)
-        && is_cache_valid(&cached, active_ctx)
+        && is_cache_valid(&cached, active_ctx, module_policy)
     {
         return Ok((cached.project, true));
     }
 
     let mut js_opts = VaelJsOptions::new(&discovered.root);
     active_ctx.clone_into(&mut js_opts.active_context);
+    js_opts.module_policy = module_policy.clone();
     let evaluated = eval_config_file(&discovered.entry, js_opts)?;
 
-    if use_cache && let Ok(inputs) = hash_files(evaluated.loaded_files.iter().map(PathBuf::as_path))
+    if use_cache
+        && evaluated.loaded_external_modules.is_empty()
+        && let Ok(inputs) = hash_files(evaluated.loaded_files.iter().map(PathBuf::as_path))
     {
         let record = CachedEvalManifest {
             schema_version: FORMAT_VERSION,
             os: std::env::consts::OS.to_owned(),
             arch: std::env::consts::ARCH.to_owned(),
             context: active_ctx.to_owned(),
+            allow_npm: module_policy.allow_npm,
+            allow_github: module_policy.allow_github,
             inputs,
             project: evaluated.project.clone(),
         };
@@ -198,7 +242,12 @@ fn load_ts_with_cache(
     Ok((evaluated.project, false))
 }
 
-fn cache_path_for_entry(cache_dir: &Path, entry: &Path, active_ctx: &str) -> PathBuf {
+fn cache_path_for_entry(
+    cache_dir: &Path,
+    entry: &Path,
+    active_ctx: &str,
+    module_policy: &JsModulePolicy,
+) -> PathBuf {
     let canon = std::fs::canonicalize(entry).unwrap_or_else(|_| entry.to_path_buf());
     let mut hasher = Sha256::new();
     hasher.update(canon.to_string_lossy().as_bytes());
@@ -208,6 +257,11 @@ fn cache_path_for_entry(cache_dir: &Path, entry: &Path, active_ctx: &str) -> Pat
     hasher.update(std::env::consts::ARCH.as_bytes());
     hasher.update(b"|");
     hasher.update(active_ctx.as_bytes());
+    hasher.update(b"|");
+    hasher.update([
+        u8::from(module_policy.allow_npm),
+        u8::from(module_policy.allow_github),
+    ]);
     let key = hex::encode(hasher.finalize());
     cache_dir.join(format!("{key}.json"))
 }
@@ -224,11 +278,17 @@ fn hash_files<'a>(
     Ok(out)
 }
 
-fn is_cache_valid(cached: &CachedEvalManifest, active_ctx: &str) -> bool {
+fn is_cache_valid(
+    cached: &CachedEvalManifest,
+    active_ctx: &str,
+    module_policy: &JsModulePolicy,
+) -> bool {
     if cached.schema_version != FORMAT_VERSION
         || cached.os != std::env::consts::OS
         || cached.arch != std::env::consts::ARCH
         || cached.context != active_ctx
+        || cached.allow_npm != module_policy.allow_npm
+        || cached.allow_github != module_policy.allow_github
         || cached.inputs.is_empty()
     {
         return false;

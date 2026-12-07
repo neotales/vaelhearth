@@ -14,8 +14,8 @@ use neotales_vaults_age_json::{AgeJsonDriver, Config as AgeJsonConfig};
 use neotales_vaults_age_sqlite::{AgeSqliteDriver, Config as AgeSqliteConfig};
 use neotales_vaults_core::{Error as VaultError, ErrorKind, RemoveOptions, SecretValue, VaultUri};
 use serde::Serialize;
+use vael_mod_vaults::VaultHostBridge;
 use vaelhearth_core::{Diagnostic, DiagnosticCategory, Project, VaultDeclaration};
-use vaelhearth_js::VaultHostBridge;
 use vaelhearth_policy::{Capability, CapabilityPolicy, SecretRedactor};
 
 /// Metadata describing a configured project vault.

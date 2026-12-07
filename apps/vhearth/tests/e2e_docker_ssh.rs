@@ -133,11 +133,22 @@ fn free_tcp_port() -> u16 {
     listener.local_addr().unwrap().port()
 }
 
+#[cfg(unix)]
 fn docker_available() -> bool {
     Command::new("docker")
-        .arg("info")
+        .args(["info", "--format", "{{.OSType}}"])
         .output()
-        .is_ok_and(|o| o.status.success())
+        .is_ok_and(|o| {
+            o.status.success()
+                && String::from_utf8_lossy(&o.stdout)
+                    .trim()
+                    .eq_ignore_ascii_case("linux")
+        })
+}
+
+#[cfg(not(unix))]
+fn docker_available() -> bool {
+    false
 }
 
 fn container_exists(name: &str) -> bool {
@@ -205,12 +216,12 @@ fn write_docker_ssh_manifest(dir: &Path, port: u16, container_name: &str) {
     std::fs::write(dir.join("vaelenv.yaml"), yaml).unwrap();
 }
 
-const TS_MANIFEST_TEMPLATE: &str = r#"import { defineEnv } from "vael:hearth";
+const TS_MANIFEST_TEMPLATE: &str = r#"import { defineConfig } from "vael:hearth";
 import { task, job } from "vael:tasks";
 import { client } from "vael:inventory";
 import { readTextFile, writeTextFile } from "vael:fs";
 
-defineEnv({
+defineConfig({
   env: {
     VH_SSH_PORT: "__PORT__",
     VH_CONTAINER: "__CONTAINER__",

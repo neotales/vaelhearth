@@ -11,78 +11,15 @@ use std::sync::{Arc, Mutex};
 use indexmap::IndexMap;
 use rquickjs::{Ctx, Object, Persistent};
 use serde::{Deserialize, Serialize};
+pub use vael_mod_ospm::{
+    OspmHostBridge, OspmManagerInfo, OspmOpOptions, OspmOpResult, OspmPackageInfo, ToolHostBridge,
+    ToolInstallRequest, ToolStatusInfo,
+};
+pub use vael_mod_tasks::StateHostBridge;
+pub use vael_mod_vaults::VaultHostBridge;
 use vaelhearth_core::{Diagnostic, Project};
 use vaelhearth_policy::{CapabilityPolicy, SecretRedactor};
 use vaeljs_std::ssh::SshState;
-
-/// Specification passed from JS `vael:tools` `installTool()` / `ensureTool()`.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct ToolInstallRequest {
-    pub id: String,
-    #[serde(default)]
-    pub version: Option<String>,
-    #[serde(default)]
-    pub provider: Option<String>,
-    #[serde(default)]
-    pub url: Option<String>,
-    #[serde(default)]
-    pub sha256: Option<String>,
-    #[serde(default)]
-    pub binaries: Vec<String>,
-    #[serde(default)]
-    pub locked: bool,
-}
-
-/// Summary of an installed or declared tool exposed to `vael:tools`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ToolStatusInfo {
-    pub id: String,
-    pub version: Option<String>,
-    pub installed: bool,
-    pub bin_dir: Option<String>,
-    pub binaries: Vec<String>,
-}
-
-/// Host bridge implemented by `vaelhearth-tools` (M2) and injected into `vael:tools`.
-#[allow(clippy::missing_errors_doc)]
-pub trait ToolHostBridge: Send + Sync {
-    /// Lists declared/installed tools for the project.
-    fn list_tools(&self) -> Result<Vec<ToolStatusInfo>, Diagnostic>;
-
-    /// Resolves an executable binary from installed tools or PATH.
-    fn which_tool(&self, binary: &str) -> Result<Option<String>, Diagnostic>;
-
-    /// Returns the installation root directory for a tool ID, if installed.
-    fn tool_path(&self, id: &str) -> Result<Option<String>, Diagnostic>;
-
-    /// Installs a tool spec and returns its status.
-    fn install_tool(&self, spec: ToolInstallRequest) -> Result<ToolStatusInfo, Diagnostic>;
-
-    /// Ensures a tool is installed (no-op if already installed with receipt).
-    fn ensure_tool(&self, spec: ToolInstallRequest) -> Result<ToolStatusInfo, Diagnostic>;
-}
-
-/// Host bridge implemented by `vaelhearth-vaults` (M3) and injected into `vael:vaults`.
-#[allow(clippy::missing_errors_doc)]
-pub trait VaultHostBridge: Send + Sync {
-    /// Reads one secret from an `nv://` URI.
-    fn get(&self, uri: &str) -> Result<String, Diagnostic>;
-
-    /// Reads multiple secrets in one call.
-    fn get_many(&self, uris: &[String]) -> Result<BTreeMap<String, String>, Diagnostic>;
-
-    /// Writes a secret to an `nv://` URI.
-    fn set(&self, uri: &str, value: &str) -> Result<(), Diagnostic>;
-
-    /// Removes a secret at an `nv://` URI.
-    fn remove(&self, uri: &str) -> Result<(), Diagnostic>;
-
-    /// Lists secret names in `vault`, optionally filtered by `prefix`.
-    fn list(&self, vault: &str, prefix: Option<&str>) -> Result<Vec<String>, Diagnostic>;
-
-    /// Lists configured vault names on the active project.
-    fn vaults(&self) -> Result<Vec<String>, Diagnostic>;
-}
 
 /// Resolved host record exposed by `InventoryHostBridge`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -136,6 +73,8 @@ pub struct HostContext {
     pub project_root: PathBuf,
     pub active_context: String,
     pub env: Rc<RefCell<IndexMap<String, String>>>,
+    pub exported_env: Rc<RefCell<IndexMap<String, String>>>,
+    pub added_paths: Rc<RefCell<Vec<String>>>,
     pub inputs: BTreeMap<String, String>,
     pub outputs: Rc<RefCell<BTreeMap<String, String>>>,
     pub all_outputs: BTreeMap<String, BTreeMap<String, String>>,
@@ -144,6 +83,9 @@ pub struct HostContext {
     pub stdout: Option<StreamSink>,
     pub stderr: Option<StreamSink>,
     pub tool_bridge: Option<Arc<dyn ToolHostBridge>>,
+    pub ospm_bridge: Option<Arc<dyn OspmHostBridge>>,
+    pub state_bridge: Option<Arc<dyn StateHostBridge>>,
+    pub state_scope: String,
     pub vault_bridge: Option<Arc<dyn VaultHostBridge>>,
     pub inventory_bridge: Option<Arc<dyn InventoryHostBridge>>,
     pub schedules: Vec<ProjectScheduleInfo>,
@@ -154,7 +96,11 @@ pub struct HostContext {
         Rc<RefCell<BTreeMap<String, Persistent<rquickjs::Function<'static>>>>>,
     pub registered_step_handlers:
         Rc<RefCell<BTreeMap<String, Persistent<rquickjs::Function<'static>>>>>,
+    pub registered_hook_handlers: vael_mod_tasks::HandlerMap,
     pub target_handler_name: Option<String>,
+    pub timers: Rc<RefCell<crate::timers::TimerQueue>>,
+    pub reactor: Rc<crate::reactor::AsyncReactor>,
+    pub db_state: Rc<RefCell<crate::builtin_db::DbState>>,
 }
 
 /// Trait implemented by custom `vael:*` host modules embedded into Vaelhearth's JS runtime.

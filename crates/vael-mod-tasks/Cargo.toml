@@ -1,0 +1,22 @@
+[package]
+name = "vael-mod-tasks"
+description = "Reusable QuickJS host module (`vael:tasks`) and JS task/job schema parsers for Vaelhearth, Vaelflow, and other VaelJS hosts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+indexmap.workspace = true
+rquickjs.workspace = true
+serde_json.workspace = true
+vaelhearth-core.workspace = true
+vaeljs-std.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -11,9 +11,10 @@ use vaelhearth_config::{ENTRY_FILENAMES, ExportFormat, export_project};
 use vaelhearth_core::{Diagnostic, DiagnosticCategory, PathOperation};
 use vaelhearth_policy::SecretRedactor;
 use vaelhearth_runtime::{
-    clear_eval_cache, eval_cache_status, load_project, resolve_environment, validate_project,
+    JsModulePolicyOverrides, clear_eval_cache, eval_cache_status, load_project,
+    load_project_with_policy, resolve_environment, validate_project,
 };
-use vaelhearth_tools::ToolManager;
+use vaelhearth_tools::{ToolManager, default_data_home, shims};
 use vaelhearth_vaults::VaultManager;
 
 use crate::OutputFormat;
@@ -29,6 +30,18 @@ pub(crate) enum ShellCommands {
         /// Emit deactivation diff reversing the project's environment changes
         #[arg(long = "deactivate")]
         deactivate: bool,
+        /// Enable directory-aware PATH switching for interactive shell hooks
+        #[arg(long = "hook")]
+        hook: bool,
+    },
+    /// Print a shell hook script (`bash`, `zsh`, `fish`, `powershell`, or `nushell`)
+    /// that automatically updates tool PATHs as you change directories
+    Hook {
+        /// Target shell (`bash`, `zsh`, `fish`, `powershell`, or `nushell`)
+        shell: String,
+        /// Also prepend `$VAELHEARTH_DATA_HOME/shims` to `PATH`
+        #[arg(long = "shims")]
+        shims: bool,
     },
 }
 
@@ -117,22 +130,184 @@ pub(crate) fn handle_shell_cmd(
     use_cache: bool,
     sub: ShellCommands,
 ) -> Result<i32, Diagnostic> {
-    let ShellCommands::Activate {
-        shell,
-        path,
-        deactivate,
-    } = sub;
-    let parsed_shell = Shell::parse(&shell).ok_or_else(|| {
+    match sub {
+        ShellCommands::Hook { shell, shims } => cmd_shell_hook(&shell, shims),
+        ShellCommands::Activate {
+            shell,
+            path,
+            deactivate,
+            hook,
+        } => cmd_shell_activate(
+            explicit_project,
+            cwd,
+            active_ctx,
+            use_cache,
+            &shell,
+            path.as_deref(),
+            deactivate,
+            hook,
+        ),
+    }
+}
+
+fn parse_shell_name(shell: &str) -> Result<Shell, Diagnostic> {
+    let lower = shell.to_ascii_lowercase();
+    let normalized = match lower.as_str() {
+        "pwsh" => "powershell",
+        "nu" => "nushell",
+        other => other,
+    };
+    Shell::parse(normalized).ok_or_else(|| {
         Diagnostic::new(
             DiagnosticCategory::Usage,
             "VH203",
             format!(
-                "unsupported shell {shell:?}; expected bash, zsh, fish, powershell, or nushell"
+                "unsupported shell {shell:?}; expected bash, zsh, fish, pwsh, powershell, or nushell"
             ),
         )
-    })?;
-    let explicit = path.as_deref().or(explicit_project);
-    let loaded = load_project(explicit, cwd, Some(active_ctx), use_cache, None)?;
+    })
+}
+
+fn cmd_shell_hook(shell: &str, include_shims: bool) -> Result<i32, Diagnostic> {
+    let parsed_shell = parse_shell_name(shell)?;
+    let mut out = String::new();
+    if include_shims {
+        let shims_path = shims::shims_dir(&default_data_home());
+        let mut diff = EnvDiff::new();
+        diff.path_prepend("PATH", shims_path.to_string_lossy().into_owned())
+            .map_err(|e| Diagnostic::new(DiagnosticCategory::Validation, "VH360", e.to_string()))?;
+        out.push_str(&diff.render(parsed_shell));
+    }
+    let hook_snippet = match parsed_shell {
+        Shell::Sh => {
+            return Err(Diagnostic::new(
+                DiagnosticCategory::Usage,
+                "VH203",
+                "directory hooks are not supported for plain `sh`; use bash, zsh, fish, powershell, or nushell (or use `--shims`)",
+            ));
+        }
+        Shell::Bash => concat!(
+            "_vh_hook() {\n",
+            "  local prev=$?\n",
+            "  eval \"$(vh shell activate bash --hook 2>/dev/null)\"\n",
+            "  return $prev\n",
+            "}\n",
+            "if [[ \";${PROMPT_COMMAND:-};\" != *\";_vh_hook;\"* ]]; then\n",
+            "  PROMPT_COMMAND=\"_vh_hook${PROMPT_COMMAND:+;$PROMPT_COMMAND}\"\n",
+            "fi\n",
+        ),
+        Shell::Zsh => concat!(
+            "_vh_hook() {\n",
+            "  eval \"$(vh shell activate zsh --hook 2>/dev/null)\"\n",
+            "}\n",
+            "autoload -Uz add-zsh-hook\n",
+            "add-zsh-hook chpwd _vh_hook\n",
+            "_vh_hook\n",
+        ),
+        Shell::Fish => concat!(
+            "function _vh_hook --on-variable PWD\n",
+            "  vh shell activate fish --hook 2>/dev/null | source\n",
+            "end\n",
+            "_vh_hook\n",
+        ),
+        Shell::PowerShell => concat!(
+            "$script:_vhLastDir = ''\n",
+            "$function:_vhOrigPrompt = $function:prompt\n",
+            "function prompt {\n",
+            "  if ($PWD.Path -ne $script:_vhLastDir) {\n",
+            "    $script:_vhLastDir = $PWD.Path\n",
+            "    $hookOut = (& vh shell activate powershell --hook 2>$null | Out-String)\n",
+            "    if ($hookOut) { Invoke-Expression $hookOut }\n",
+            "  }\n",
+            "  & $function:_vhOrigPrompt\n",
+            "}\n",
+        ),
+        Shell::Nushell => concat!(
+            "$env.config = ($env.config | upsert hooks.env_change.PWD ($env.config.hooks.env_change.PWD? | default [] | append {\n",
+            "  condition: { |before, after| $before != $after }\n",
+            "  code: { |before, after| vh shell activate nushell --hook | lines | each { |l| nu -c $l } | ignore }\n",
+            "}))\n",
+        ),
+    };
+    out.push_str(hook_snippet);
+    print!("{out}");
+    Ok(0)
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn cmd_shell_activate(
+    explicit_project: Option<&Path>,
+    cwd: &Path,
+    active_ctx: &str,
+    use_cache: bool,
+    shell: &str,
+    path: Option<&Path>,
+    deactivate: bool,
+    hook: bool,
+) -> Result<i32, Diagnostic> {
+    let parsed_shell = parse_shell_name(shell)?;
+    let explicit = path.or(explicit_project);
+    let loaded = match load_project(explicit, cwd, Some(active_ctx), use_cache, None) {
+        Ok(proj) => Some(proj),
+        Err(_) if hook => None,
+        Err(diag) => return Err(diag),
+    };
+
+    if hook {
+        let prev_joined = std::env::var("__VH_PREV_TOOL_PATHS").unwrap_or_default();
+        let prev_dirs: Vec<PathBuf> = if prev_joined.is_empty() {
+            Vec::new()
+        } else {
+            std::env::split_paths(&prev_joined).collect()
+        };
+        let current_path = std::env::var("PATH").unwrap_or_default();
+        let mut cleaned_parts: Vec<PathBuf> = std::env::split_paths(&current_path)
+            .filter(|entry| !prev_dirs.iter().any(|p| p == entry))
+            .collect();
+
+        let mut next_added = Vec::new();
+        if let Some(ref loaded_proj) = loaded {
+            let tool_mgr = ToolManager::new(&loaded_proj.discovered.root, None);
+            let tool_bins = tool_mgr.activated_bin_dirs(&loaded_proj.project);
+            for dir in tool_bins {
+                next_added.push(PathBuf::from(dir));
+            }
+            for op in &loaded_proj.project.path {
+                if let PathOperation::Prepend { path: p, .. } = op {
+                    next_added.push(PathBuf::from(p));
+                }
+            }
+        }
+
+        let mut new_path_parts = next_added.clone();
+        new_path_parts.append(&mut cleaned_parts);
+        let mut diff = EnvDiff::new();
+        if let Ok(joined_path) = std::env::join_paths(&new_path_parts) {
+            let next_path_str = joined_path.to_string_lossy().into_owned();
+            if next_path_str != current_path {
+                diff.set("PATH", next_path_str).map_err(|e| {
+                    Diagnostic::new(DiagnosticCategory::Validation, "VH360", e.to_string())
+                })?;
+            }
+        }
+        if next_added.is_empty() {
+            if !prev_joined.is_empty() {
+                diff.unset("__VH_PREV_TOOL_PATHS").map_err(|e| {
+                    Diagnostic::new(DiagnosticCategory::Validation, "VH360", e.to_string())
+                })?;
+            }
+        } else if let Ok(joined_prev) = std::env::join_paths(&next_added) {
+            diff.set(
+                "__VH_PREV_TOOL_PATHS",
+                joined_prev.to_string_lossy().into_owned(),
+            )
+            .map_err(|e| Diagnostic::new(DiagnosticCategory::Validation, "VH360", e.to_string()))?;
+        }
+        print!("{}", diff.render(parsed_shell));
+        return Ok(0);
+    }
+
+    let loaded = loaded.expect("non-hook errors returned early");
     let redactor = SecretRedactor::new();
     let tool_mgr = ToolManager::new(&loaded.discovered.root, None);
     let tool_bins = tool_mgr.activated_bin_dirs(&loaded.project);
@@ -152,10 +327,18 @@ pub(crate) fn handle_shell_cmd(
         Some(&secret_fn),
     )?;
 
-    let baseline: IndexMap<String, String> = std::env::vars().collect();
+    let mut baseline: IndexMap<String, String> = IndexMap::new();
+    for (k, v) in std::env::vars() {
+        let key = if cfg!(windows) && k.eq_ignore_ascii_case("PATH") {
+            "PATH".to_owned()
+        } else {
+            k
+        };
+        baseline.insert(key, v);
+    }
     let mut diff = EnvDiff::new();
     for (k, v) in &resolved.values {
-        if k == "PATH" {
+        if k.eq_ignore_ascii_case("PATH") {
             continue;
         }
         if baseline.get(k) != Some(v) {
@@ -356,10 +539,18 @@ pub(crate) fn handle_export_cmd(
     cwd: &Path,
     active_ctx: &str,
     use_cache: bool,
+    js_overrides: &JsModulePolicyOverrides,
     args: &ExportArgs,
 ) -> Result<i32, Diagnostic> {
     let explicit = args.path.as_deref().or(explicit_project);
-    let loaded = load_project(explicit, cwd, Some(active_ctx), use_cache, None)?;
+    let loaded = load_project_with_policy(
+        explicit,
+        cwd,
+        Some(active_ctx),
+        use_cache,
+        None,
+        Some(js_overrides),
+    )?;
     let fmt = ExportFormat::parse(&args.kind)?;
     let rendered = export_project(&loaded.project, fmt)?;
     if let Some(out_path) = &args.out {

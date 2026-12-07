@@ -1,4 +1,3 @@
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -30,13 +29,23 @@ fn create_tool_archive(
     let enc = GzEncoder::new(file, Compression::default());
     let mut builder = tar::Builder::new(enc);
 
-    let script = format!("#!/bin/sh\necho {output_msg}\n");
+    #[cfg(windows)]
+    let (member, script) = (
+        format!("{bin_name}.cmd"),
+        format!("@echo off\r\necho {output_msg}\r\n"),
+    );
+    #[cfg(not(windows))]
+    let (member, script) = (
+        bin_name.to_owned(),
+        format!("#!/bin/sh\necho {output_msg}\n"),
+    );
+
     let mut header = tar::Header::new_gnu();
     header.set_size(script.len() as u64);
     header.set_mode(0o755);
     header.set_cksum();
     builder
-        .append_data(&mut header, bin_name, script.as_bytes())
+        .append_data(&mut header, member, script.as_bytes())
         .unwrap();
     builder.finish().unwrap();
     let enc = builder.into_inner().unwrap();
@@ -64,11 +73,11 @@ format_version: 1
 tools:
   - id: greeter
     version: 1.2.3
-    url: "{}"
+    url: {}
     sha256: "{}"
     binaries: ["greeter"]
 "#,
-        archive.display(),
+        serde_json::to_string(&archive.display().to_string()).unwrap(),
         sha
     );
     std::fs::write(dir.path().join("vaelenv.yaml"), manifest).unwrap();
@@ -78,7 +87,11 @@ tools:
     std::fs::create_dir_all(&rogue_bin).unwrap();
     let rogue_exe = rogue_bin.join("rogue");
     std::fs::write(&rogue_exe, "#!/bin/sh\necho rogue\n").unwrap();
-    std::fs::set_permissions(&rogue_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&rogue_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
 
     let list_before = run_vh(
         dir.path(),
@@ -171,11 +184,11 @@ format_version: 1
 tools:
   - id: mybin
     version: 0.1.0
-    url: "{}"
+    url: {}
     sha256: "0000000000000000000000000000000000000000000000000000000000000000"
     binaries: ["mybin"]
 "#,
-        archive.display()
+        serde_json::to_string(&archive.display().to_string()).unwrap()
     );
     std::fs::write(dir.path().join("vaelenv.yaml"), bad_manifest).unwrap();
 
@@ -216,7 +229,7 @@ tasks:
       const status = ensureTool({{
         id: "mybin",
         version: "0.2.0",
-        url: "{}",
+        url: {},
         sha256: "{}",
         binaries: ["mybin"],
       }});
@@ -227,7 +240,7 @@ tasks:
       const out = execSync([resolved]);
       writeTextFile("tool-out.txt", out.text().trim());
 "#,
-        archive.display(),
+        serde_json::to_string(&archive.display().to_string()).unwrap(),
         sha
     );
     std::fs::write(dir.path().join("vaelenv.yaml"), manifest).unwrap();
@@ -269,4 +282,387 @@ tasks:
     );
     let list_json: Vec<serde_json::Value> = serde_json::from_slice(&list_out.stdout).unwrap();
     assert!(list_json.iter().any(|t| t["id"] == "selfbin"));
+}
+
+fn mock_github_release_payload(base: &str, archive_sha: &str) -> (String, String) {
+    let assets: Vec<_> = [
+        ("hello-2.1.0-x86_64-unknown-linux-gnu.tar.gz", "gnu.tar.gz"),
+        (
+            "hello-2.1.0-x86_64-unknown-linux-musl.tar.gz",
+            "musl.tar.gz",
+        ),
+        (
+            "hello-2.1.0-x86_64-unknown-linux-musl.tar.gz.sha256",
+            "musl.tar.gz.sha256",
+        ),
+        (
+            "hello-2.1.0-aarch64-unknown-linux-gnu.tar.gz",
+            "arm-gnu.tar.gz",
+        ),
+        (
+            "hello-2.1.0-aarch64-unknown-linux-musl.tar.gz",
+            "arm-musl.tar.gz",
+        ),
+        (
+            "hello-2.1.0-aarch64-unknown-linux-musl.tar.gz.sha256",
+            "arm-musl.tar.gz.sha256",
+        ),
+        ("hello-2.1.0-x86_64-apple-darwin.tar.gz", "mac-intel.tar.gz"),
+        (
+            "hello-2.1.0-x86_64-apple-darwin.tar.gz.sha256",
+            "mac-intel.tar.gz.sha256",
+        ),
+        ("hello-2.1.0-aarch64-apple-darwin.tar.gz", "mac.tar.gz"),
+        (
+            "hello-2.1.0-aarch64-apple-darwin.tar.gz.sha256",
+            "mac.tar.gz.sha256",
+        ),
+        (
+            "hello-2.1.0-x86_64-pc-windows-msvc.tar.gz",
+            "win-x64.tar.gz",
+        ),
+        (
+            "hello-2.1.0-x86_64-pc-windows-msvc.tar.gz.sha256",
+            "win-x64.tar.gz.sha256",
+        ),
+        (
+            "hello-2.1.0-aarch64-pc-windows-msvc.tar.gz",
+            "win-arm64.tar.gz",
+        ),
+        (
+            "hello-2.1.0-aarch64-pc-windows-msvc.tar.gz.sha256",
+            "win-arm64.tar.gz.sha256",
+        ),
+    ]
+    .into_iter()
+    .map(|(name, file)| {
+        serde_json::json!({
+            "name": name,
+            "browser_download_url": format!("{base}/download/{file}"),
+        })
+    })
+    .collect();
+    let release_json = serde_json::json!({
+        "tag_name": "v2.1.0",
+        "prerelease": false,
+        "draft": false,
+        "assets": assets,
+    })
+    .to_string();
+    let mut sha_body = String::new();
+    for name in [
+        "hello-2.1.0-x86_64-unknown-linux-musl.tar.gz",
+        "hello-2.1.0-aarch64-unknown-linux-musl.tar.gz",
+        "hello-2.1.0-x86_64-apple-darwin.tar.gz",
+        "hello-2.1.0-aarch64-apple-darwin.tar.gz",
+        "hello-2.1.0-x86_64-pc-windows-msvc.tar.gz",
+        "hello-2.1.0-aarch64-pc-windows-msvc.tar.gz",
+    ] {
+        use std::fmt::Write as _;
+        let _ = writeln!(sha_body, "{archive_sha}  {name}");
+    }
+    (release_json, sha_body)
+}
+
+fn spawn_mock_github_server(
+    archive_bytes: Vec<u8>,
+    archive_sha: &str,
+) -> (String, std::thread::JoinHandle<()>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://127.0.0.1:{}", addr.port());
+    let (release_json, sha_body) = mock_github_release_payload(&base, archive_sha);
+    let handle = std::thread::spawn(move || {
+        for _ in 0..8 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut req_buf = [0u8; 2048];
+            let n = stream.read(&mut req_buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&req_buf[..n]);
+            let path = req
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("/");
+            let (ctype, body): (&str, Vec<u8>) = if path.ends_with("/releases/latest") {
+                ("application/json", release_json.as_bytes().to_vec())
+            } else if path.ends_with(".sha256") {
+                ("text/plain", sha_body.as_bytes().to_vec())
+            } else {
+                ("application/octet-stream", archive_bytes.clone())
+            };
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(hdr.as_bytes());
+            let _ = stream.write_all(&body);
+        }
+    });
+    (base, handle)
+}
+
+#[test]
+fn cross_platform_targets_os_skip_raw_and_aqua_local_registry() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let user_bin = tempfile::tempdir().unwrap();
+
+    let raw_bin = dir.path().join("rawcli");
+    std::fs::write(&raw_bin, "#!/bin/sh\necho raw-ok\n").unwrap();
+
+    let (os_skip_id, os_skip_provider) = if cfg!(windows) {
+        ("linux-apt-only", "apt")
+    } else {
+        ("win-choco-only", "choco")
+    };
+
+    let (aqua_tgz, aqua_sha) = create_tool_archive(
+        dir.path(),
+        "acme_1.0.0_linux_amd64.tar.gz",
+        "acme-cli",
+        "aqua-ok",
+    );
+    let aqua_file_url = if cfg!(windows) {
+        format!("file:///{}", aqua_tgz.to_string_lossy().replace('\\', "/"))
+    } else {
+        format!("file://{}", aqua_tgz.display())
+    };
+    std::fs::create_dir_all(dir.path().join("aqua-reg/pkgs/acme/acme-cli")).unwrap();
+    std::fs::write(
+        dir.path().join("aqua-reg/pkgs/acme/acme-cli/registry.yaml"),
+        format!(
+            "packages:\n  - type: http\n    repo_owner: acme\n    repo_name: acme-cli\n    url: \"{aqua_file_url}\"\n    format: tar.gz\n    files:\n      - name: acme-cli\n",
+        ),
+    )
+    .unwrap();
+
+    std::fs::write(
+        dir.path().join(".vaelenv.ts"),
+        format!(
+            r#"
+import {{ defineConfig }} from "vael:hearth";
+export default defineConfig({{
+  tools: [
+    {{ id: {os_skip_id:?}, provider: {os_skip_provider:?} }},
+    {{ id: "rawcli", provider: "archive", target: "user", version: "1.0.0", url: {:?}, format: "raw", binaries: ["rawcli"] }},
+    {{ id: "aqua:acme/acme-cli", version: "v1.0.0", registryPath: "./aqua-reg", sha256: {:?} }},
+  ],
+}});
+"#,
+            raw_bin.display().to_string(),
+            aqua_sha
+        ),
+    )
+    .unwrap();
+
+    let install_out = Command::new(vh_bin())
+        .current_dir(dir.path())
+        .env("VAELHEARTH_DATA_HOME", data.path())
+        .env("VAELHEARTH_USER_BIN", user_bin.path())
+        .args(["--format", "json", "tool", "install"])
+        .output()
+        .unwrap();
+    assert!(
+        install_out.status.success(),
+        "install failed: {install_out:?}"
+    );
+    let outcomes: Vec<serde_json::Value> = serde_json::from_slice(&install_out.stdout).unwrap();
+    assert_eq!(outcomes[0]["status"], "skipped");
+    assert_eq!(outcomes[0]["provider"], os_skip_provider);
+    assert_eq!(outcomes[1]["status"], "installed");
+    assert_eq!(outcomes[1]["target"], "user");
+    assert!(user_bin.path().join("rawcli").exists());
+    assert_eq!(outcomes[2]["status"], "installed");
+    assert_eq!(outcomes[2]["provider"], "aqua");
+
+    // Incompatible explicit target (e.g. brew + project on Linux/macOS) fails with VH345.
+    let bad_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        bad_dir.path().join("vaelenv.yaml"),
+        "format_version: 1\ntools:\n  - id: foo\n    provider: brew\n    target: project\n",
+    )
+    .unwrap();
+    if cfg!(any(target_os = "macos", target_os = "linux")) {
+        let bad = Command::new(vh_bin())
+            .current_dir(bad_dir.path())
+            .env("VAELHEARTH_DATA_HOME", data.path())
+            .args(["tool", "install"])
+            .output()
+            .unwrap();
+        let bad_err = String::from_utf8_lossy(&bad.stderr);
+        assert!(!bad.status.success());
+        assert!(
+            bad_err.contains("VH345"),
+            "expected VH345 in stderr, got: {bad_err}"
+        );
+    }
+}
+
+#[test]
+fn github_mock_mise_asset_selection_tofu_and_locked_install() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let (tgz, sha) = create_tool_archive(dir.path(), "payload.tar.gz", "hello", "gh-hello-v2.1.0");
+    let bytes = std::fs::read(&tgz).unwrap();
+    let (api_base, _srv) = spawn_mock_github_server(bytes, &sha);
+
+    std::fs::write(
+        dir.path().join(".vaelenv.ts"),
+        format!(
+            r#"
+import {{ defineConfig }} from "vael:hearth";
+export default defineConfig({{
+  tools: [
+    {{
+      id: "github:acme/hello",
+      apiBase: "{api_base}",
+      libc: "musl",
+      exclude: ["*gnu*"],
+      binaries: ["hello"],
+    }},
+  ],
+}});
+"#
+        ),
+    )
+    .unwrap();
+
+    let lock = run_vh(dir.path(), data.path(), &["tool", "lock"]);
+    assert!(lock.status.success(), "github lock failed: {lock:?}");
+    let lock_body = std::fs::read_to_string(dir.path().join("vaelenv.lock")).unwrap();
+    assert!(lock_body.contains(&sha));
+    assert!(lock_body.contains("v2.1.0"));
+
+    let install = run_vh(dir.path(), data.path(), &["tool", "install", "--locked"]);
+    assert!(
+        install.status.success(),
+        "locked github install failed: {install:?}"
+    );
+    let exec_out = run_vh(dir.path(), data.path(), &["exec", "--", "hello"]);
+    assert_eq!(
+        String::from_utf8_lossy(&exec_out.stdout).trim(),
+        "gh-hello-v2.1.0"
+    );
+}
+
+fn run_shim_output(shim: &Path, cwd: &Path, data: &Path) -> String {
+    #[cfg(windows)]
+    let out = Command::new("cmd")
+        .args(["/C", &shim.to_string_lossy()])
+        .current_dir(cwd)
+        .env("VAELHEARTH_DATA_HOME", data)
+        .output()
+        .unwrap();
+    #[cfg(not(windows))]
+    let out = Command::new(shim)
+        .current_dir(cwd)
+        .env("VAELHEARTH_DATA_HOME", data)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+#[test]
+fn multicall_shims_and_shell_hook_switch_paths_without_pollution() {
+    let root = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let proj_a = root.path().join("proj-a");
+    let proj_b = root.path().join("proj-b");
+    let empty_dir = root.path().join("outside");
+    std::fs::create_dir_all(&proj_a).unwrap();
+    std::fs::create_dir_all(&proj_b).unwrap();
+    std::fs::create_dir_all(&empty_dir).unwrap();
+
+    let (arch_a, sha_a) = create_tool_archive(&proj_a, "v1.tar.gz", "shimtool", "from-proj-a-v1");
+    let (arch_b, sha_b) = create_tool_archive(&proj_b, "v2.tar.gz", "shimtool", "from-proj-b-v2");
+    std::fs::write(
+        proj_a.join("vaelenv.yaml"),
+        format!(
+            "format_version: 1\ntools:\n  - id: shimtool\n    version: \"1.0.0\"\n    url: {}\n    sha256: \"{sha_a}\"\n    binaries: [shimtool]\n",
+            serde_json::to_string(&arch_a.display().to_string()).unwrap()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        proj_b.join("vaelenv.yaml"),
+        format!(
+            "format_version: 1\ntools:\n  - id: shimtool\n    version: \"2.0.0\"\n    url: {}\n    sha256: \"{sha_b}\"\n    binaries: [shimtool]\n",
+            serde_json::to_string(&arch_b.display().to_string()).unwrap()
+        ),
+    )
+    .unwrap();
+
+    assert!(
+        run_vh(&proj_a, data.path(), &["tool", "install"])
+            .status
+            .success()
+    );
+    assert!(
+        run_vh(&proj_b, data.path(), &["tool", "install"])
+            .status
+            .success()
+    );
+    assert!(
+        run_vh(&proj_a, data.path(), &["tool", "reshim"])
+            .status
+            .success()
+    );
+
+    #[cfg(windows)]
+    let shim = data.path().join("shims/shimtool.cmd");
+    #[cfg(not(windows))]
+    let shim = data.path().join("shims/shimtool");
+    assert!(
+        shim.exists(),
+        "expected generated shim at {}",
+        shim.display()
+    );
+
+    assert_eq!(
+        run_shim_output(&shim, &proj_a, data.path()),
+        "from-proj-a-v1"
+    );
+    assert_eq!(
+        run_shim_output(&shim, &proj_b, data.path()),
+        "from-proj-b-v2"
+    );
+
+    let hook = run_vh(&proj_a, data.path(), &["shell", "hook", "bash", "--shims"]);
+    assert!(hook.status.success());
+    let hook_str = String::from_utf8_lossy(&hook.stdout);
+    assert!(hook_str.contains("PROMPT_COMMAND"));
+    assert!(hook_str.contains("shims"));
+
+    let act_a = run_vh(
+        &proj_a,
+        data.path(),
+        &["shell", "activate", "bash", "--hook"],
+    );
+    let act_a_str = String::from_utf8_lossy(&act_a.stdout);
+    assert!(act_a_str.contains("__VH_PREV_TOOL_PATHS"));
+    let prev_val = act_a_str
+        .lines()
+        .find_map(|l| l.strip_prefix("export __VH_PREV_TOOL_PATHS="))
+        .unwrap()
+        .trim_matches('\'');
+
+    let joined_path = std::env::join_paths([PathBuf::from(prev_val), empty_dir.clone()])
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let leave = Command::new(vh_bin())
+        .current_dir(&empty_dir)
+        .env("VAELHEARTH_DATA_HOME", data.path())
+        .env("__VH_PREV_TOOL_PATHS", prev_val)
+        .env("PATH", joined_path)
+        .args(["shell", "activate", "bash", "--hook"])
+        .output()
+        .unwrap();
+    assert!(leave.status.success());
+    let leave_str = String::from_utf8_lossy(&leave.stdout);
+    assert!(leave_str.contains("unset __VH_PREV_TOOL_PATHS"));
+    assert!(!leave_str.contains("1.0.0/bin"));
 }

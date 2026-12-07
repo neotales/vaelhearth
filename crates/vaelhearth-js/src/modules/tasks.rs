@@ -1,93 +1,39 @@
-//! `vael:tasks` host module: `task`, `job`, `getInput`, `setOutput`, `getOutput`.
+//! `vael:tasks` host adapter backed by [`vael_mod_tasks`].
 
 use std::rc::Rc;
 
-use rquickjs::{Ctx, Function, Object, Result};
-use vaelhearth_core::{FORMAT_VERSION, Project};
+use rquickjs::{Ctx, Object, Result};
+use vael_mod_tasks::TasksModuleContext;
 
 use crate::host::{HostContext, HostModule};
-use crate::modules::hearth::{parse_job_object, parse_task_object};
 
 pub struct TasksModule;
 
 impl HostModule for TasksModule {
     fn specifier(&self) -> &'static str {
-        "vael:tasks"
+        vael_mod_tasks::SPECIFIER
     }
 
     fn exports(&self) -> &[&str] {
-        &["task", "job", "getInput", "setOutput", "getOutput"]
+        vael_mod_tasks::EXPORTS
     }
 
     fn build_object<'js>(&self, ctx: &Ctx<'js>, host: &Rc<HostContext>) -> Result<Object<'js>> {
-        let obj = Object::new(ctx.clone())?;
-
-        let host_task = Rc::clone(host);
-        obj.set(
-            "task",
-            Function::new(
-                ctx.clone(),
-                move |ctx: Ctx<'js>, name: String, def: Object<'js>| -> Result<()> {
-                    let parsed = parse_task_object(&ctx, &host_task, &name, &def)?;
-                    let mut guard = host_task.evaluated_project.borrow_mut();
-                    let project = guard.get_or_insert_with(|| Project {
-                        format_version: FORMAT_VERSION,
-                        ..Project::default()
-                    });
-                    project.tasks.insert(name, parsed);
-                    Ok(())
-                },
-            )?,
-        )?;
-
-        let host_job = Rc::clone(host);
-        obj.set(
-            "job",
-            Function::new(
-                ctx.clone(),
-                move |ctx: Ctx<'js>, name: String, def: Object<'js>| -> Result<()> {
-                    let parsed = parse_job_object(&ctx, &host_job, &name, &def)?;
-                    let mut guard = host_job.evaluated_project.borrow_mut();
-                    let project = guard.get_or_insert_with(|| Project {
-                        format_version: FORMAT_VERSION,
-                        ..Project::default()
-                    });
-                    project.jobs.insert(name, parsed);
-                    Ok(())
-                },
-            )?,
-        )?;
-
-        let inputs = host.inputs.clone();
-        obj.set(
-            "getInput",
-            Function::new(ctx.clone(), move |name: String| -> Option<String> {
-                inputs.get(&name).cloned()
-            })?,
-        )?;
-
-        let outputs_set = Rc::clone(&host.outputs);
-        obj.set(
-            "setOutput",
-            Function::new(ctx.clone(), move |name: String, value: String| {
-                outputs_set.borrow_mut().insert(name, value);
-            })?,
-        )?;
-
-        let all_outputs = host.all_outputs.clone();
-        obj.set(
-            "getOutput",
-            Function::new(
-                ctx.clone(),
-                move |task_name: String, key: String| -> Option<String> {
-                    all_outputs
-                        .get(&task_name)
-                        .and_then(|map| map.get(&key))
-                        .cloned()
-                },
-            )?,
-        )?;
-
-        Ok(obj)
+        let mask_redactor = host.redactor.clone();
+        let state = TasksModuleContext {
+            evaluated_project: Rc::clone(&host.evaluated_project),
+            task_handlers: Rc::clone(&host.registered_task_handlers),
+            step_handlers: Rc::clone(&host.registered_step_handlers),
+            hook_handlers: Rc::clone(&host.registered_hook_handlers),
+            inputs: host.inputs.clone(),
+            outputs: Rc::clone(&host.outputs),
+            exported_env: Rc::clone(&host.exported_env),
+            added_paths: Rc::clone(&host.added_paths),
+            add_mask: Some(Rc::new(move |secret| mask_redactor.register(secret))),
+            state_bridge: host.state_bridge.clone(),
+            state_scope: host.state_scope.clone(),
+            all_outputs: host.all_outputs.clone(),
+        };
+        vael_mod_tasks::build_tasks_object(ctx, &state)
     }
 }

@@ -114,10 +114,10 @@ fn cli_runs_ts_entrypoint_and_vaelenv_dotenv() {
     std::fs::write(
         dir.path().join(".vaelenv.ts"),
         r#"
-import { defineEnv, env } from "vael:hearth";
+import { defineConfig, env } from "vael:hearth";
 import { writeTextFile } from "vael:fs";
 
-export default defineEnv({
+export default defineConfig({
   env: { MODE: "ts" },
   tasks: {
     write: {

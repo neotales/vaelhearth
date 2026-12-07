@@ -1,14 +1,16 @@
 //! CLI handlers for `vh tool`, `vh runtime`, `vh use`, and `vh self use`.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Subcommand};
+use indexmap::IndexMap;
 use vaelhearth_core::{
-    Diagnostic, DiagnosticCategory, Project, SourceSpan, ToolDeclaration, ToolScope,
+    Diagnostic, DiagnosticCategory, Project, SourceSpan, ToolDeclaration, ToolTarget,
 };
-use vaelhearth_policy::CapabilityPolicy;
-use vaelhearth_runtime::load_project;
-use vaelhearth_tools::{RuntimeManager, ToolManager, ToolReceipt};
+use vaelhearth_policy::{CapabilityPolicy, SecretRedactor};
+use vaelhearth_runtime::{load_project, resolve_environment};
+use vaelhearth_tools::{RuntimeManager, ToolInstallOutcome, ToolManager, default_data_home, shims};
 
 use crate::OutputFormat;
 
@@ -17,6 +19,16 @@ pub(crate) struct ToolUseArgs {
     pub id: String,
     #[arg(long = "version")]
     pub version: Option<String>,
+    #[arg(long = "provider")]
+    pub provider: Option<String>,
+    #[arg(long = "target")]
+    pub target: Option<String>,
+    #[arg(long = "repo")]
+    pub repo: Option<String>,
+    #[arg(long = "asset-pattern")]
+    pub asset_pattern: Option<String>,
+    #[arg(long = "archive-format")]
+    pub asset_format: Option<String>,
     #[arg(long = "url")]
     pub url: Option<String>,
     #[arg(long = "sha256")]
@@ -71,10 +83,18 @@ pub(crate) enum ToolCommands {
         #[arg(long = "version")]
         version: Option<String>,
     },
-    /// Purge all managed tools in `VAELHEARTH_DATA_HOME`
+    /// Purge all managed tools and shims in `VAELHEARTH_DATA_HOME`
     Purge,
     /// Remove unpinned tools not declared by the active project
     Cleanup,
+    /// Rebuild multi-call shims in `$VAELHEARTH_DATA_HOME/shims`
+    Reshim,
+    /// Resolve and execute a managed tool binary for the active directory
+    Exec {
+        binary: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -122,7 +142,9 @@ pub(crate) fn handle_tool_cmd(
             handle_tool_use(explicit_project, cwd, active_ctx, use_cache, format, &args)
         }
         ToolCommands::Remove { id, version } => {
-            let removed = ToolManager::new(cwd, None).remove(&id, version.as_deref())?;
+            let mgr = ToolManager::new(cwd, None);
+            let removed = mgr.remove(&id, version.as_deref())?;
+            maybe_reshim(&mgr);
             if format == OutputFormat::Json {
                 println!("{}", serde_json::json!({ "id": id, "removed": removed }));
             } else {
@@ -155,14 +177,20 @@ pub(crate) fn handle_tool_cmd(
         }
         ToolCommands::Cleanup => {
             let loaded = load_project(explicit_project, cwd, Some(active_ctx), use_cache, None)?;
-            let removed =
-                ToolManager::new(&loaded.discovered.root, None).cleanup(&loaded.project)?;
+            let mgr = ToolManager::new(&loaded.discovered.root, None);
+            let removed = mgr.cleanup(&loaded.project)?;
+            maybe_reshim(&mgr);
             if format == OutputFormat::Json {
                 println!("{}", serde_json::json!({ "removed": removed }));
             } else {
                 println!("cleaned up {removed} unused tool(s)");
             }
             Ok(0)
+        }
+        ToolCommands::Reshim => cmd_tool_reshim(cwd, format),
+        ToolCommands::Exec { binary, args } => {
+            let raw: Vec<OsString> = args.into_iter().map(OsString::from).collect();
+            Ok(exec_shim_binary(&binary, &raw))
         }
     }
 }
@@ -201,14 +229,17 @@ fn cmd_tool_plan(
         );
     } else {
         for entry in plan {
-            let status = if entry.installed {
+            let status = if entry.skipped {
+                "skipped"
+            } else if entry.installed {
                 "installed"
             } else {
                 "missing"
             };
+            let target_str = entry.install_target.map_or("auto", ToolTarget::as_str);
             println!(
-                "{}@{} ({}) [{}]",
-                entry.id, entry.version, entry.target, status
+                "{}@{} [provider={}, target={}] ({}) [{}]",
+                entry.id, entry.version, entry.provider, target_str, entry.target, status
             );
         }
     }
@@ -276,15 +307,25 @@ fn cmd_tool_install(
     let loaded = load_project(explicit_project, cwd, Some(active_ctx), use_cache, None)?;
     let mgr = ToolManager::new(&loaded.discovered.root, None);
     let policy = CapabilityPolicy::AllowAll;
-    let receipts = install_selected(&mgr, &loaded.project, locked, id, &policy)?;
+    let outcomes = install_selected(&mgr, &loaded.project, locked, id, &policy)?;
+    maybe_reshim(&mgr);
     if format == OutputFormat::Json {
         println!(
             "{}",
-            serde_json::to_string_pretty(&receipts).unwrap_or_default()
+            serde_json::to_string_pretty(&outcomes).unwrap_or_default()
         );
     } else {
-        for r in receipts {
-            println!("installed {}@{} -> {}", r.id, r.version, r.bin_dir);
+        for o in outcomes {
+            match o {
+                ToolInstallOutcome::Installed(r) => {
+                    println!("installed {}@{} -> {}", r.id, r.version, r.bin_dir);
+                }
+                ToolInstallOutcome::Skipped {
+                    id,
+                    provider,
+                    reason,
+                } => println!("skipped {id} ({provider}): {reason}"),
+            }
         }
     }
     Ok(0)
@@ -302,15 +343,25 @@ fn cmd_tool_update(
     let mgr = ToolManager::new(&loaded.discovered.root, None);
     let policy = CapabilityPolicy::AllowAll;
     let _ = mgr.lock(&loaded.project)?;
-    let receipts = install_selected(&mgr, &loaded.project, false, id, &policy)?;
+    let outcomes = install_selected(&mgr, &loaded.project, false, id, &policy)?;
+    maybe_reshim(&mgr);
     if format == OutputFormat::Json {
         println!(
             "{}",
-            serde_json::to_string_pretty(&receipts).unwrap_or_default()
+            serde_json::to_string_pretty(&outcomes).unwrap_or_default()
         );
     } else {
-        for r in receipts {
-            println!("updated {}@{} -> {}", r.id, r.version, r.bin_dir);
+        for o in outcomes {
+            match o {
+                ToolInstallOutcome::Installed(r) => {
+                    println!("updated {}@{} -> {}", r.id, r.version, r.bin_dir);
+                }
+                ToolInstallOutcome::Skipped {
+                    id,
+                    provider,
+                    reason,
+                } => println!("skipped {id} ({provider}): {reason}"),
+            }
         }
     }
     Ok(0)
@@ -322,7 +373,7 @@ fn install_selected(
     locked: bool,
     id: Option<&str>,
     policy: &CapabilityPolicy,
-) -> Result<Vec<ToolReceipt>, Diagnostic> {
+) -> Result<Vec<ToolInstallOutcome>, Diagnostic> {
     if let Some(target_id) = id {
         let decl = project
             .tools
@@ -352,7 +403,15 @@ fn cmd_tool_list(cwd: &Path, format: OutputFormat) -> i32 {
     } else {
         for item in items {
             let pin = if item.pinned { " [pinned]" } else { "" };
-            println!("{}@{} -> {}{}", item.id, item.version, item.bin_dir, pin);
+            let prov = item.provider.as_deref().unwrap_or("archive");
+            println!(
+                "{}@{} [{prov}/{}] -> {}{}",
+                item.id,
+                item.version,
+                item.target.as_str(),
+                item.bin_dir,
+                pin
+            );
         }
     }
     0
@@ -414,23 +473,35 @@ pub(crate) fn handle_tool_use(
     args: &ToolUseArgs,
 ) -> Result<i32, Diagnostic> {
     let (root, project) = try_project_or_empty(explicit_project, cwd, active_ctx, use_cache);
+    let explicit_target = match args.target.as_deref() {
+        Some(t) => Some(ToolTarget::parse(t)?),
+        None if args.global => Some(ToolTarget::User),
+        None => None,
+    };
     let declared = project.tools.iter().find(|t| t.id == args.id);
     let mut decl = declared.cloned().unwrap_or_else(|| ToolDeclaration {
         id: args.id.clone(),
-        version: None,
-        provider: None,
-        url: None,
-        sha256: None,
-        binaries: Vec::new(),
-        scope: if args.global {
-            ToolScope::Global
-        } else {
-            ToolScope::Project
-        },
+        target: explicit_target,
         source: SourceSpan::default(),
+        ..ToolDeclaration::default()
     });
     if let Some(v) = &args.version {
         decl.version = Some(v.clone());
+    }
+    if let Some(p) = &args.provider {
+        decl.provider = Some(p.clone());
+    }
+    if explicit_target.is_some() {
+        decl.target = explicit_target;
+    }
+    if let Some(r) = &args.repo {
+        decl.repo = Some(r.clone());
+    }
+    if let Some(ap) = &args.asset_pattern {
+        decl.asset_pattern = Some(ap.clone());
+    }
+    if let Some(f) = &args.asset_format {
+        decl.format = Some(f.clone());
     }
     if let Some(u) = &args.url {
         decl.url = Some(u.clone());
@@ -441,27 +512,144 @@ pub(crate) fn handle_tool_use(
     if !args.bins.is_empty() {
         decl.binaries.clone_from(&args.bins);
     }
-    if args.global {
-        decl.scope = ToolScope::Global;
-    }
 
-    let receipt = ToolManager::new(root, None).install_one(
-        &decl,
-        args.locked,
-        &CapabilityPolicy::AllowAll,
-    )?;
+    let mgr = ToolManager::new(root, None);
+    let outcome = mgr.install_one(&decl, args.locked, &CapabilityPolicy::AllowAll)?;
+    maybe_reshim(&mgr);
     if format == OutputFormat::Json {
         println!(
             "{}",
-            serde_json::to_string_pretty(&receipt).unwrap_or_default()
+            serde_json::to_string_pretty(&outcome).unwrap_or_default()
+        );
+    } else {
+        match outcome {
+            ToolInstallOutcome::Installed(receipt) => {
+                println!(
+                    "activated {}@{} -> {}",
+                    receipt.id, receipt.version, receipt.bin_dir
+                );
+            }
+            ToolInstallOutcome::Skipped {
+                id,
+                provider,
+                reason,
+            } => println!("skipped {id} ({provider}): {reason}"),
+        }
+    }
+    Ok(0)
+}
+
+fn find_vh_executable() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let stem = exe
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())?;
+    (stem == "vh" || stem == "vhearth").then_some(exe)
+}
+
+fn maybe_reshim(mgr: &ToolManager) {
+    if let Some(vh_exe) = find_vh_executable() {
+        let _ = shims::reshim(mgr.data_home(), &vh_exe, &mgr.all_receipts());
+    }
+}
+
+fn cmd_tool_reshim(cwd: &Path, format: OutputFormat) -> Result<i32, Diagnostic> {
+    let mgr = ToolManager::new(cwd, None);
+    let vh_exe = std::env::current_exe().map_err(|e| {
+        Diagnostic::new(
+            DiagnosticCategory::Internal,
+            "VH700",
+            format!("cannot resolve current vh executable: {e}"),
+        )
+    })?;
+    let written = shims::reshim(mgr.data_home(), &vh_exe, &mgr.all_receipts())?;
+    let paths: Vec<String> = written
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    if format == OutputFormat::Json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "shims_dir": shims::shims_dir(mgr.data_home()).display().to_string(),
+                "shims": paths,
+            })
         );
     } else {
         println!(
-            "activated {}@{} -> {}",
-            receipt.id, receipt.version, receipt.bin_dir
+            "generated {} shim(s) in {}",
+            paths.len(),
+            shims::shims_dir(mgr.data_home()).display()
         );
     }
     Ok(0)
+}
+
+/// Resolves and runs `binary` using the active project context (for shims and `vh tool exec`).
+pub(crate) fn exec_shim_binary(binary: &str, args: &[OsString]) -> i32 {
+    let cwd = match std::env::current_dir() {
+        Ok(d) => d,
+        Err(err) => {
+            eprintln!("vh: failed to determine cwd: {err}");
+            return 1;
+        }
+    };
+    let data_home = default_data_home();
+    let loaded = load_project(None, &cwd, None, true, None).ok();
+    let project_root = loaded.as_ref().map(|l| l.discovered.root.as_path());
+    let project = loaded.as_ref().map(|l| &l.project);
+
+    let Some(target_exe) = shims::resolve_binary_for_cwd(project_root, project, &data_home, binary)
+    else {
+        eprintln!(
+            "vh: managed tool `{binary}` not found for `{}`",
+            cwd.display()
+        );
+        return 127;
+    };
+
+    let mut cmd = std::process::Command::new(&target_exe);
+    cmd.args(args);
+    if let Some(loaded_proj) = &loaded {
+        let mgr = ToolManager::new(&loaded_proj.discovered.root, Some(data_home.clone()));
+        let bins = mgr.activated_bin_dirs(&loaded_proj.project);
+        let redactor = SecretRedactor::new();
+        if let Ok(resolved) = resolve_environment(
+            &loaded_proj.project,
+            &loaded_proj.discovered.root,
+            std::env::consts::OS,
+            "default",
+            &[],
+            &IndexMap::new(),
+            &[],
+            &std::collections::BTreeMap::new(),
+            &bins,
+            &redactor,
+            None,
+        ) {
+            for (k, v) in resolved.values {
+                let final_v = if k.eq_ignore_ascii_case("PATH") {
+                    shims::strip_dir_from_path(&v, &shims::shims_dir(&data_home))
+                } else {
+                    v
+                };
+                cmd.env(k, final_v);
+            }
+        }
+    } else if let Ok(raw_path) = std::env::var("PATH") {
+        cmd.env(
+            "PATH",
+            shims::strip_dir_from_path(&raw_path, &shims::shims_dir(&data_home)),
+        );
+    }
+
+    match cmd.status() {
+        Ok(status) => status.code().unwrap_or(1),
+        Err(err) => {
+            eprintln!("vh: failed to execute `{}`: {err}", target_exe.display());
+            126
+        }
+    }
 }
 
 pub(crate) fn handle_runtime_cmd(

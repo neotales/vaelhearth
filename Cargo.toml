@@ -2,6 +2,9 @@
 resolver = "3"
 members = [
     "apps/vhearth",
+    "crates/vael-mod-ospm",
+    "crates/vael-mod-tasks",
+    "crates/vael-mod-vaults",
     "crates/vaelhearth-core",
     "crates/vaelhearth-policy",
     "crates/vaelhearth-config",
@@ -21,6 +24,9 @@ authors = ["NeoTales", "x0craft"]
 repository = "https://github.com/neotales/vaelhearth"
 
 [workspace.dependencies]
+vael-mod-ospm = { path = "crates/vael-mod-ospm" }
+vael-mod-tasks = { path = "crates/vael-mod-tasks" }
+vael-mod-vaults = { path = "crates/vael-mod-vaults" }
 vaelhearth-core = { path = "crates/vaelhearth-core" }
 vaelhearth-policy = { path = "crates/vaelhearth-policy" }
 vaelhearth-config = { path = "crates/vaelhearth-config" }
@@ -33,20 +39,30 @@ neotales-age = "=0.0.0-alpha.4"
 neotales-args = "=0.0.0-alpha.1"
 neotales-dotenv = "=0.0.0-alpha.1"
 neotales-env = "=0.0.0-alpha.1"
-neotales-exec = "=0.0.0-alpha.2"
-neotales-exec-script = "=0.0.0-alpha.2"
-neotales-run-script = "=0.0.0-alpha.2"
-neotales-ospm-archive = { path = "submodules/rs-ospm/archive" }
-neotales-ospm-release = { path = "submodules/rs-ospm/release" }
+neotales-exec = "=0.0.0-alpha.3"
+neotales-exec-script = "=0.0.0-alpha.3"
+neotales-run-script = "=0.0.0-alpha.3"
+neotales-ospm-archives = { path = "submodules/rs-ospm/archives", features = ["archive", "github", "gitlab", "release"] }
+neotales-ospm-core = { path = "submodules/rs-ospm/core" }
+neotales-ospm-lang-tools = { path = "submodules/rs-ospm/lang-tools", features = ["all"] }
+neotales-ospm-linux = { path = "submodules/rs-ospm/linux", features = ["all-cli", "aur"] }
+neotales-ospm-unix = { path = "submodules/rs-ospm/unix", features = ["all"] }
+neotales-ospm-windows = { path = "submodules/rs-ospm/windows", features = ["chocolatey-cli", "installers-local", "scoop-cli", "winget-cli"] }
 neotales-vaults-core = { path = "submodules/rs-vaults/core" }
 neotales-vaults = { path = "submodules/rs-vaults/vaults" }
 neotales-vaults-age-json = { path = "submodules/rs-vaults/age-json" }
 neotales-vaults-age-sqlite = { path = "submodules/rs-vaults/age-sqlite" }
 
-vaeljs-builtins = { version = "=0.0.0-alpha.4", features = ["ansi", "assert", "chars", "console", "fmt", "os", "path", "slices", "strings", "uuid"] }
-vaeljs-module-policy = { version = "=0.0.0-alpha.4", features = ["typescript"] }
-vaeljs-std = { version = "=0.0.0-alpha.4", features = ["archive", "crypto", "exec", "fetch", "fs", "os", "ssh", "template"] }
+vaeljs-builtins = { version = "=0.0.0-alpha.7", features = ["ansi", "assert", "chars", "concurrency", "console", "db", "error", "fmt", "os", "path", "resilience", "results", "slices", "strings", "uuid"] }
+vaeljs-dbapi = { version = "=0.0.0-alpha.7", default-features = false, features = ["all-drivers"] }
+vaeljs-dts = "=0.0.0-alpha.7"
+vaeljs-module-policy = { version = "=0.0.0-alpha.7", features = ["typescript"] }
+vaeljs-npm = { version = "=0.0.0-alpha.7", features = ["network"] }
+vaeljs-remote = { version = "=0.0.0-alpha.7", features = ["network"] }
+vaeljs-std = { version = "=0.0.0-alpha.7", features = ["archive", "crypto", "exec", "fetch", "fs", "os", "ssh", "template"] }
 rquickjs = { version = "=0.15.0", default-features = false, features = ["loader", "std"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+zeroize = "1"
 
 clap = { version = "4", features = ["derive"] }
 ctrlc = "3.5"

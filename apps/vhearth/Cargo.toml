@@ -20,6 +20,7 @@ name = "vh"
 path = "src/bin/vh.rs"
 
 [dependencies]
+vael-mod-tasks.workspace = true
 vaelhearth-config.workspace = true
 vaelhearth-core.workspace = true
 vaelhearth-js.workspace = true
@@ -43,3 +44,4 @@ neotales-age.workspace = true
 sha2.workspace = true
 tar = "0.4"
 tempfile.workspace = true
+vaeljs-npm.workspace = true

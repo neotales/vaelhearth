@@ -12,6 +12,8 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+vael-mod-ospm.workspace = true
+vael-mod-tasks.workspace = true
 vaelhearth-config.workspace = true
 vaelhearth-core.workspace = true
 vaelhearth-js.workspace = true
@@ -27,6 +29,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 hex.workspace = true
+tempfile.workspace = true
+toml.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true

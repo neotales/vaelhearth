@@ -12,6 +12,9 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+vael-mod-ospm.workspace = true
+vael-mod-tasks.workspace = true
+vael-mod-vaults.workspace = true
 vaelhearth-core.workspace = true
 vaelhearth-policy.workspace = true
 indexmap.workspace = true
@@ -19,10 +22,16 @@ neotales-exec-script.workspace = true
 rquickjs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tokio.workspace = true
 url.workspace = true
 vaeljs-builtins.workspace = true
+vaeljs-dbapi.workspace = true
+vaeljs-dts.workspace = true
 vaeljs-module-policy.workspace = true
+vaeljs-npm.workspace = true
+vaeljs-remote.workspace = true
 vaeljs-std.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

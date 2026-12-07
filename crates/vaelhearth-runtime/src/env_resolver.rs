@@ -12,7 +12,7 @@ use vaelhearth_core::{
 use vaelhearth_policy::{SecretRedactor, should_redact_key};
 
 /// Callback used in M3+ to resolve `nv://` secret references during env expansion.
-pub type SecretResolverFn<'a> = &'a dyn Fn(&str) -> Result<String, Diagnostic>;
+pub type SecretResolverFn<'a> = &'a (dyn Fn(&str) -> Result<String, Diagnostic> + Sync);
 
 /// One resolved environment entry with full provenance and secret classification.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -68,7 +68,8 @@ pub fn resolve_environment(
     let platform = current_platform();
 
     // 1. Parent process environment
-    for (k, v) in std::env::vars() {
+    for (raw_k, v) in std::env::vars() {
+        let k = normalize_key(&raw_k);
         let secret = should_redact_key(&k);
         if secret {
             redactor.register(&v);
@@ -95,7 +96,8 @@ pub fn resolve_environment(
 
     // 3. Project env declarations
     for entry in &project.environment {
-        let mut is_secret = entry.secret || should_redact_key(&entry.key);
+        let key = normalize_key(&entry.key);
+        let mut is_secret = entry.secret || should_redact_key(&key);
         let raw_val = if entry.value.starts_with("nv://") {
             is_secret = true;
             if let Some(resolver) = secret_resolver {
@@ -111,15 +113,15 @@ pub fn resolve_environment(
             redactor.register(&expanded);
         }
         entries.insert(
-            entry.key.clone(),
+            key.clone(),
             ResolvedEnvEntry {
-                key: entry.key.clone(),
+                key: key.clone(),
                 value: expanded.clone(),
                 source: entry.source.clone(),
                 secret: is_secret,
             },
         );
-        values.insert(entry.key.clone(), expanded);
+        values.insert(key, expanded);
     }
 
     // 4. Project PATH operations
@@ -132,17 +134,17 @@ pub fn resolve_environment(
 
     // 5. Activated tool bin directories (prepended so project tools win over global PATH)
     for bin_dir in tool_bin_dirs.iter().rev() {
-        let current_path = values.get("PATH").map(String::as_str);
-        let next = prepend_path_platform(current_path, std::slice::from_ref(bin_dir), platform);
-        values.insert("PATH".to_owned(), next.clone());
-        entries.insert(
-            "PATH".to_owned(),
-            ResolvedEnvEntry {
-                key: "PATH".to_owned(),
-                value: next,
-                source: SourceSpan::new("<tools>", 0, 0),
-                secret: false,
-            },
+        let current_path = existing_path_value(&values);
+        let next = prepend_path_platform(
+            current_path.as_deref(),
+            std::slice::from_ref(bin_dir),
+            platform,
+        );
+        set_path_value(
+            &mut values,
+            &mut entries,
+            next,
+            SourceSpan::new("<tools>", 0, 0),
         );
     }
 
@@ -153,8 +155,9 @@ pub fn resolve_environment(
         }
         apply_dotenv_file(project_root, import, &mut values, &mut entries, redactor)?;
     }
-    for (k, raw) in extra_env {
-        let mut is_secret = should_redact_key(k);
+    for (raw_k, raw) in extra_env {
+        let k = normalize_key(raw_k);
+        let mut is_secret = should_redact_key(&k);
         let raw_val = if raw.starts_with("nv://") {
             is_secret = true;
             if let Some(resolver) = secret_resolver {
@@ -179,7 +182,7 @@ pub fn resolve_environment(
                 secret: is_secret,
             },
         );
-        values.insert(k.clone(), expanded);
+        values.insert(k, expanded);
     }
 
     // 7. CLI --dotenv & --env overrides (highest precedence)
@@ -192,10 +195,11 @@ pub fn resolve_environment(
         };
         apply_dotenv_file(project_root, &import, &mut values, &mut entries, redactor)?;
     }
-    for (k, raw) in cli_overrides {
+    for (raw_k, raw) in cli_overrides {
+        let k = normalize_key(raw_k);
         let span = SourceSpan::new("<cli:--env>", 0, 0);
         let expanded = expand_value(raw, &values, &span)?;
-        let secret = should_redact_key(k);
+        let secret = should_redact_key(&k);
         if secret {
             redactor.register(&expanded);
         }
@@ -208,7 +212,7 @@ pub fn resolve_environment(
                 secret,
             },
         );
-        values.insert(k.clone(), expanded);
+        values.insert(k, expanded);
     }
 
     Ok(ResolvedEnvironment { values, entries })
@@ -256,20 +260,21 @@ fn apply_dotenv_file(
     }
     let file_display = target.display().to_string();
     for assignment in doc.assignments() {
-        let secret = should_redact_key(&assignment.key);
+        let key = normalize_key(&assignment.key);
+        let secret = should_redact_key(&key);
         if secret {
             redactor.register(&assignment.value);
         }
         entries.insert(
-            assignment.key.clone(),
+            key.clone(),
             ResolvedEnvEntry {
-                key: assignment.key.clone(),
+                key: key.clone(),
                 value: assignment.value.clone(),
                 source: SourceSpan::new(file_display.clone(), assignment.span.line, 1),
                 secret,
             },
         );
-        values.insert(assignment.key.clone(), assignment.value.clone());
+        values.insert(key, assignment.value.clone());
     }
     Ok(())
 }
@@ -289,6 +294,53 @@ fn expand_value(
     })
 }
 
+fn normalize_key(key: &str) -> String {
+    if cfg!(windows) && key.eq_ignore_ascii_case("PATH") {
+        "PATH".to_owned()
+    } else {
+        key.to_owned()
+    }
+}
+
+fn existing_path_value(values: &IndexMap<String, String>) -> Option<String> {
+    values
+        .get("PATH")
+        .or_else(|| {
+            values
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+                .map(|(_, v)| v)
+        })
+        .cloned()
+}
+
+fn set_path_value(
+    values: &mut IndexMap<String, String>,
+    entries: &mut IndexMap<String, ResolvedEnvEntry>,
+    updated: String,
+    source: SourceSpan,
+) {
+    let stale_keys: Vec<String> = values
+        .keys()
+        .filter(|k| *k != "PATH" && k.eq_ignore_ascii_case("PATH"))
+        .cloned()
+        .collect();
+    for k in stale_keys {
+        values.shift_remove(&k);
+        entries.shift_remove(&k);
+    }
+    values.insert("PATH".to_owned(), updated.clone());
+    entries.insert(
+        "PATH".to_owned(),
+        ResolvedEnvEntry {
+            key: "PATH".to_owned(),
+            value: updated,
+            source,
+            secret: false,
+        },
+    );
+}
+
 fn apply_path_op(
     op: &PathOperation,
     project_root: &Path,
@@ -306,21 +358,63 @@ fn apply_path_op(
     } else {
         project_root.join(&expanded).to_string_lossy().into_owned()
     };
-    let current = values.get("PATH").map(String::as_str);
+    let current = existing_path_value(values);
     let entry_list = [resolved_path];
     let updated = match op {
-        PathOperation::Prepend { .. } => prepend_path_platform(current, &entry_list, platform),
-        PathOperation::Append { .. } => append_path_platform(current, &entry_list, platform),
+        PathOperation::Prepend { .. } => {
+            prepend_path_platform(current.as_deref(), &entry_list, platform)
+        }
+        PathOperation::Append { .. } => {
+            append_path_platform(current.as_deref(), &entry_list, platform)
+        }
     };
-    values.insert("PATH".to_owned(), updated.clone());
-    entries.insert(
-        "PATH".to_owned(),
-        ResolvedEnvEntry {
-            key: "PATH".to_owned(),
-            value: updated,
-            source: span.clone(),
-            secret: false,
-        },
-    );
+    set_path_value(values, entries, updated, span.clone());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_path_op_preserves_mixed_case_path_without_duplicates() {
+        let mut values = IndexMap::new();
+        values.insert("Path".to_owned(), r"C:\Windows\System32".to_owned());
+        let mut entries = IndexMap::new();
+        entries.insert(
+            "Path".to_owned(),
+            ResolvedEnvEntry {
+                key: "Path".to_owned(),
+                value: r"C:\Windows\System32".to_owned(),
+                source: SourceSpan::new("<process>", 0, 0),
+                secret: false,
+            },
+        );
+        let added = if cfg!(windows) {
+            r"C:\tools\bin"
+        } else {
+            "/opt/tools/bin"
+        };
+        let op = PathOperation::Prepend {
+            path: added.to_owned(),
+            filter: vaelhearth_core::EntryFilter::always(),
+            source: SourceSpan::new("vaelenv.yaml", 1, 1),
+        };
+        apply_path_op(
+            &op,
+            Path::new("."),
+            Platform::Windows,
+            &mut values,
+            &mut entries,
+        )
+        .unwrap();
+
+        let expected = format!(r"{added};C:\Windows\System32");
+        assert!(!values.contains_key("Path"));
+        assert!(!entries.contains_key("Path"));
+        assert_eq!(
+            values.get("PATH").map(String::as_str),
+            Some(expected.as_str())
+        );
+    }
 }

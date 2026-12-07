@@ -38,7 +38,11 @@ fn init_bare_git_repo_with_commit(dir: &Path) -> (String, String) {
     run_git(&work, &["add", "."]);
     run_git(&work, &["commit", "-m", "initial", "--quiet"]);
     let sha = run_git(&work, &["rev-parse", "HEAD"]);
-    let url = format!("file://{}", work.display());
+    let url = if cfg!(windows) {
+        format!("file:///{}", work.to_string_lossy().replace('\\', "/"))
+    } else {
+        format!("file://{}", work.display())
+    };
     (url, sha)
 }
 

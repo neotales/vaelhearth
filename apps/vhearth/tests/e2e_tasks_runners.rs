@@ -73,12 +73,8 @@ fn assert_ok(out: &Output, label: &str) {
     );
 }
 
-#[test]
-fn e2e_multi_runner_tasks_including_pwsh() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    std::fs::create_dir_all(root.join("pwsh-work")).unwrap();
-
+#[cfg(unix)]
+fn write_and_run_multi_runner_tasks(root: &Path) {
     std::fs::write(
         root.join("vaelenv.yaml"),
         r#"
@@ -111,10 +107,14 @@ tasks:
   t_exec:
     needs: [t_portable]
     use: exec
-    run: "touch"
-    args: ["exec.out"]
-  t_js:
+    run: "echo exec:$SHARED_TOKEN > exec.out"
+  t_raw:
     needs: [t_exec]
+    use: raw
+    run: "touch"
+    args: ["raw.out"]
+  t_js:
+    needs: [t_raw]
     use: vaeljs
     run: |
       import { readTextFile, writeTextFile } from "vael:fs";
@@ -123,6 +123,7 @@ tasks:
         readTextFile("sh.out").trim(),
         readTextFile("python.out").trim(),
         readTextFile("portable.out").trim(),
+        readTextFile("exec.out").trim(),
       ].join("|");
       writeTextFile("js.out", summary);
   t_pwsh:
@@ -145,9 +146,65 @@ tasks:
     let js_summary = std::fs::read_to_string(root.join("js.out")).unwrap();
     assert_eq!(
         js_summary,
-        "bash:runner-ok|sh:runner-ok|py:runner-ok|portable:runner-ok"
+        "bash:runner-ok|sh:runner-ok|py:runner-ok|portable:runner-ok|exec:runner-ok"
     );
-    assert!(root.join("exec.out").is_file());
+    assert!(root.join("raw.out").is_file());
+}
+
+#[cfg(not(unix))]
+fn write_and_run_multi_runner_tasks(root: &Path) {
+    std::fs::write(
+        root.join("vaelenv.yaml"),
+        r#"
+format_version: 1
+env:
+  SHARED_TOKEN: runner-ok
+  VH_PWSH_ENV: pwsh-env-ok
+tasks:
+  t_portable:
+    use: portable
+    run: "echo portable:$SHARED_TOKEN > portable.out"
+  t_exec:
+    needs: [t_portable]
+    use: exec
+    run: "echo exec:$SHARED_TOKEN > exec.out"
+  t_js:
+    needs: [t_exec]
+    use: vaeljs
+    run: |
+      import { readTextFile, writeTextFile } from "vael:fs";
+      const summary = [
+        readTextFile("portable.out").trim(),
+        readTextFile("exec.out").trim(),
+      ].join("|");
+      writeTextFile("js.out", summary);
+  t_pwsh:
+    use: pwsh
+    cwd: pwsh-work
+    run: |
+      $ErrorActionPreference = 'Stop'
+      $payload = @{
+        edition = $PSVersionTable.PSEdition
+        env_val = $env:VH_PWSH_ENV
+        cwd = (Get-Location).Path
+      } | ConvertTo-Json -Compress
+      Set-Content -Path "pwsh.json" -Value $payload -NoNewline
+"#,
+    )
+    .unwrap();
+
+    let res = run_vh(root, &["run", "t_js"], &[]);
+    assert_ok(&res, "vh run t_js");
+    let js_summary = std::fs::read_to_string(root.join("js.out")).unwrap();
+    assert_eq!(js_summary, "portable:runner-ok|exec:runner-ok");
+}
+
+#[test]
+fn e2e_multi_runner_tasks_including_pwsh() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("pwsh-work")).unwrap();
+    write_and_run_multi_runner_tasks(root);
 
     let require_pwsh = std::env::var("VAELHEARTH_REQUIRE_PWSH_E2E").as_deref() == Ok("1");
     if let Some(path_env) = resolve_pwsh_path_env() {
@@ -183,27 +240,27 @@ fn e2e_cwd_and_force_flags() {
 format_version: 1
 tasks:
   check_cwd:
-    use: bash
+    use: portable
     cwd: nested/work
-    run: "pwd -P > cwd.txt"
+    run: "pwd > cwd.txt"
   manifest_cwd:
-    use: bash
-    run: "pwd -P > cli_cwd.txt"
+    use: portable
+    run: "pwd > cli_cwd.txt"
   conditional_task:
     if: "false"
-    use: bash
+    use: portable
     run: "echo forced >> forced.log"
   predicate_forced:
     if: "false"
     force: "env.FORCE_RUN == '1'"
-    use: bash
+    use: portable
     run: "echo predicate-forced > pred_forced.txt"
 jobs:
   job_cwd:
     steps:
       - name: record_job_cwd
-        use: bash
-        run: "pwd -P > job_cwd.txt"
+        use: portable
+        run: "pwd > job_cwd.txt"
 "#,
     )
     .unwrap();
@@ -235,14 +292,19 @@ jobs:
         root.join("cli-cwd").canonicalize().unwrap()
     );
 
-    assert_ok(
-        &run_vh(
-            root,
-            &["exec", "--cwd", "cli-cwd", "--", "touch", "exec_cwd.txt"],
-            &[],
-        ),
-        "exec --cwd",
-    );
+    #[cfg(windows)]
+    let exec_args = [
+        "exec",
+        "--cwd",
+        "cli-cwd",
+        "--",
+        "cmd",
+        "/C",
+        "type nul > exec_cwd.txt",
+    ];
+    #[cfg(not(windows))]
+    let exec_args = ["exec", "--cwd", "cli-cwd", "--", "touch", "exec_cwd.txt"];
+    assert_ok(&run_vh(root, &exec_args, &[]), "exec --cwd");
     assert!(root.join("cli-cwd/exec_cwd.txt").is_file());
 
     assert_ok(
@@ -279,38 +341,45 @@ fn e2e_timeout_allow_failure_and_always_cleanup() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
 
+    #[cfg(windows)]
+    let (slow_use, slow_run) = ("cmd", "ping -n 11 127.0.0.1 > nul");
+    #[cfg(not(windows))]
+    let (slow_use, slow_run) = ("bash", "sleep 10");
+
     std::fs::write(
         root.join("vaelenv.yaml"),
-        r#"
+        format!(
+            r#"
 format_version: 1
 tasks:
   slow_timeout:
     timeout: 1
-    use: bash
-    run: "sleep 10"
+    use: {slow_use}
+    run: "{slow_run}"
 jobs:
   failure_with_cleanup:
     steps:
       - name: s1_fail
-        use: bash
+        use: portable
         run: "exit 2"
       - name: s2_skipped
-        use: bash
-        run: "touch should_not_exist.txt"
+        use: portable
+        run: "echo bad > should_not_exist.txt"
       - name: s3_cleanup
         if: "always"
-        use: bash
+        use: portable
         run: "echo cleaned > cleanup.txt"
   allow_failure_job:
     steps:
       - name: s1_soft_fail
         allow_failure: true
-        use: bash
+        use: portable
         run: "exit 3"
       - name: s2_after_soft_fail
-        use: bash
+        use: portable
         run: "echo continued > continued.txt"
-"#,
+"#
+        ),
     )
     .unwrap();
 
@@ -366,10 +435,10 @@ tasks:
       import { params } from "vael:tasks";
       writeTextFile("tpl.txt", params.flavor);
   pre_hook:
-    use: bash
+    use: portable
     run: "echo pre > order.log"
   post_hook:
-    use: bash
+    use: portable
     run: "echo post >> order.log"
   produce:
     extends: base_tpl
@@ -382,7 +451,7 @@ tasks:
   consume:
     needs: [produce]
     if: "outputs.produce.artifact == 'v1-ok'"
-    use: bash
+    use: portable
     run: "echo consumed >> order.log"
 "#,
     )
@@ -417,7 +486,7 @@ tasks:
       popd > pstack_pop.txt
   shell_alias:
     needs: [portable_default]
-    use: shell
+    use: exec
     env:
       PATH: ""
     run: |
@@ -521,12 +590,12 @@ export function registerHelperTasks(): void {
 "#;
 
 const VAELENV_TS: &str = r#"
-import { defineEnv, env, context } from "vael:hearth";
+import { defineConfig, env, context } from "vael:hearth";
 import { task, job, setOutput, getOutput } from "vael:tasks";
 import { writeTextFile } from "vael:fs";
 import { registerHelperTasks } from "./helpers.ts";
 
-defineEnv({
+defineConfig({
   env: {
     APP_MODE: "ts-e2e",
   },
@@ -647,5 +716,1305 @@ fn e2e_vaelenv_ts_tasks_and_jobs_imports() {
     assert!(
         yaml.contains("ts_pipeline"),
         "exported YAML missing ts_pipeline"
+    );
+}
+
+const VAELENV_RETURN_TS: &str = r#"
+import { task, job, getOutput } from "vael:tasks";
+import { writeTextFile } from "vael:fs";
+
+task("producer", {
+  run() {
+    return { value: "test", count: 3 };
+  },
+});
+
+task("async_producer", {
+  needs: ["producer"],
+  async run() {
+    return { asyncTag: `${getOutput("producer", "value")}-async` };
+  },
+});
+
+task("async_void", {
+  needs: ["async_producer"],
+  async run() {},
+});
+
+task("consumer", {
+  needs: ["async_void"],
+  if: "outputs.producer.value == 'test'",
+  run() {
+    writeTextFile(
+      "return-proof.txt",
+      `${getOutput("producer", "value")}:${getOutput("producer", "count")}:${getOutput("async_producer", "asyncTag")}`
+    );
+  },
+});
+
+task("return_err", {
+  run() {
+    return new Error("returned-error-fail");
+  },
+});
+
+task("return_promise_err", {
+  async run() {
+    return new Error("promised-error-fail");
+  },
+});
+
+job("err_with_cleanup", {
+  steps: [
+    { task: "return_err" },
+    {
+      id: "cleanup",
+      if: "always",
+      run() {
+        writeTextFile("err-cleanup.txt", "cleaned");
+      },
+    },
+  ],
+});
+"#;
+
+#[test]
+fn e2e_vaelenv_ts_run_return_outputs_error_and_promises() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("vaelenv.ts"), VAELENV_RETURN_TS).unwrap();
+
+    assert_ok(
+        &run_vh(root, &["run", "consumer"], &[]),
+        "ts return consumer",
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("return-proof.txt")).unwrap(),
+        "test:3:test-async"
+    );
+
+    let async_err = run_vh(root, &["run", "return_promise_err"], &[]);
+    assert!(!async_err.status.success(), "return_promise_err must fail");
+    let async_stderr = String::from_utf8_lossy(&async_err.stderr);
+    assert!(
+        async_stderr.contains("promised-error-fail"),
+        "expected promised-error-fail in stderr, got:\n{async_stderr}"
+    );
+
+    let err_job = run_vh(root, &["job", "run", "err_with_cleanup"], &[]);
+    assert!(!err_job.status.success(), "err_with_cleanup must fail");
+    let job_stderr = String::from_utf8_lossy(&err_job.stderr);
+    assert!(
+        job_stderr.contains("returned-error-fail"),
+        "expected returned-error-fail in stderr, got:\n{job_stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("err-cleanup.txt")).unwrap(),
+        "cleaned"
+    );
+}
+
+const VAELENV_CTX_TS: &str = r#"
+import { defineConfig } from "vael:hearth";
+import { task, job } from "vael:tasks";
+import { writeTextFile } from "vael:fs";
+
+defineConfig({
+  env: {
+    CTX_VAR: "ctx-env-ok",
+  },
+});
+
+task("seed", {
+  run() {
+    return { greeting: "hello-ctx" };
+  },
+});
+
+task("worker", {
+  id: "worker_id",
+  description: "Worker task metadata",
+  help: "Runs with TaskContext",
+  cwd: "ctx-sub",
+  needs: ["seed"],
+  args: ["alpha"],
+  timeout: 30,
+  run(ctx) {
+    return {
+      summary: [
+        ctx.id,
+        ctx.name,
+        ctx.kind,
+        ctx.description,
+        ctx.meta.help,
+        ctx.needs.join(","),
+        ctx.context,
+        ctx.args.join(","),
+        String(ctx.force),
+        String(ctx.timeout),
+        ctx.env.CTX_VAR,
+        ctx.env.get("CTX_VAR"),
+        ctx.outputs.seed.greeting,
+        ctx.cwd.endsWith("ctx-sub") ? "cwd-ok" : ctx.cwd,
+        ctx.projectRoot,
+      ].join("|"),
+    };
+  },
+});
+
+job("ctx_job", {
+  steps: [
+    { task: "worker" },
+    {
+      id: "inspect_step",
+      name: "Inspect Step",
+      run(ctx) {
+        writeTextFile(
+          "ctx-proof.json",
+          JSON.stringify({
+            kind: ctx.kind,
+            id: ctx.id,
+            name: ctx.name,
+            workerSummary: ctx.outputs.worker.summary,
+          })
+        );
+      },
+    },
+    {
+      id: "zero_arg_step",
+      run() {
+        writeTextFile("zero-arg.txt", "still-works");
+      },
+    },
+  ],
+});
+"#;
+
+#[test]
+fn e2e_vaelenv_ts_run_task_context() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("ctx-sub")).unwrap();
+    std::fs::write(root.join("vaelenv.ts"), VAELENV_CTX_TS).unwrap();
+
+    assert_ok(
+        &run_vh(root, &["job", "run", "-F", "ctx_job"], &[]),
+        "ctx_job",
+    );
+    let proof_raw = std::fs::read_to_string(root.join("ctx-proof.json")).unwrap();
+    let proof: serde_json::Value = serde_json::from_str(&proof_raw).unwrap();
+    assert_eq!(proof["kind"], "step");
+    assert_eq!(proof["id"], "inspect_step");
+    assert_eq!(proof["name"], "Inspect Step");
+
+    let expected_root = root.canonicalize().unwrap().to_string_lossy().into_owned();
+    let summary = proof["workerSummary"].as_str().unwrap();
+    assert!(
+        summary.starts_with(
+            "worker_id|worker|task|Worker task metadata|Runs with TaskContext|seed|default|alpha|true|30|ctx-env-ok|ctx-env-ok|hello-ctx|cwd-ok|"
+        ),
+        "unexpected worker summary: {summary}"
+    );
+    assert!(
+        Path::new(summary.rsplit('|').next().unwrap())
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            == expected_root,
+        "unexpected projectRoot in summary: {summary}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("zero-arg.txt")).unwrap(),
+        "still-works"
+    );
+}
+
+const VAELENV_INPUTS_HELP_TS: &str = r#"
+import { task } from "vael:tasks";
+import { writeTextFile } from "vael:fs";
+
+task("deploy", {
+  desc: "Deploy service artifact",
+  help: "Deploys to target environment.\nExample: vh deploy -i target=prod",
+  inputs: {
+    env: { type: "string", default: "staging", desc: "Target environment" },
+    target: { type: "string", required: true, desc: "Cluster target name" },
+    dry: false,
+  },
+  run(ctx) {
+    writeTextFile(
+      "deploy-out.txt",
+      `${ctx.desc}|${ctx.inputs.env}|${ctx.inputs.target}|${ctx.inputs.dry}|${ctx.getInput("target")}`
+    );
+  },
+});
+"#;
+
+#[test]
+fn e2e_task_inputs_desc_and_cli_help() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("vaelenv.ts"), VAELENV_INPUTS_HELP_TS).unwrap();
+
+    for help_args in [
+        &["deploy", "--help"][..],
+        &["deploy", "-h"][..],
+        &["run", "deploy", "--help"][..],
+        &["run", "deploy", "-h"][..],
+    ] {
+        let h = run_vh(root, help_args, &[]);
+        assert_ok(&h, &format!("vh {help_args:?}"));
+        let out = String::from_utf8_lossy(&h.stdout);
+        assert!(
+            out.contains("Deploy service artifact"),
+            "{help_args:?}: {out}"
+        );
+        assert!(
+            out.contains("Deploys to target environment."),
+            "{help_args:?}: {out}"
+        );
+        assert!(
+            out.contains("target (string, required)"),
+            "{help_args:?}: {out}"
+        );
+        assert!(
+            out.contains("env (string, optional, default=staging)"),
+            "{help_args:?}: {out}"
+        );
+        assert!(!root.join("deploy-out.txt").exists(), "help ran the task!");
+    }
+
+    let cli_help = run_vh(root, &["run", "--help"], &[]);
+    assert_ok(&cli_help, "vh run --help");
+    let cli_help_out = String::from_utf8_lossy(&cli_help.stdout);
+    assert!(cli_help_out.contains("--input"), "{cli_help_out}");
+
+    let missing = run_vh(root, &["run", "deploy"], &[]);
+    assert!(
+        !missing.status.success(),
+        "missing required input must fail"
+    );
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("VH205"),
+        "stderr: {}",
+        String::from_utf8_lossy(&missing.stderr)
+    );
+
+    assert_ok(
+        &run_vh(
+            root,
+            &["run", "deploy", "-i", "target=prod-us", "-i", "env=prod"],
+            &[],
+        ),
+        "vh run deploy with inputs",
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("deploy-out.txt")).unwrap(),
+        "Deploy service artifact|prod|prod-us|false|prod-us"
+    );
+
+    // Also verify YAML `desc:` and `inputs:` shorthand parsing + resolution.
+    let yaml_dir = tempfile::tempdir().unwrap();
+    let yroot = yaml_dir.path();
+    std::fs::write(
+        yroot.join("vaelenv.yaml"),
+        r#"
+format_version: 1
+tasks:
+  greet:
+    desc: Short YAML desc
+    help: Run greet --help check
+    inputs:
+      who: world
+      count: 2
+    run: "echo {{ .inputs.who }}:{{ .inputs.count }} > yaml-greet.txt"
+"#,
+    )
+    .unwrap();
+    assert_ok(
+        &run_vh(yroot, &["run", "greet", "-i", "who=vael"], &[]),
+        "yaml inputs",
+    );
+    assert_eq!(
+        std::fs::read_to_string(yroot.join("yaml-greet.txt"))
+            .unwrap()
+            .trim(),
+        "vael:2"
+    );
+    let yh = run_vh(yroot, &["greet", "-h"], &[]);
+    assert_ok(&yh, "vh greet -h");
+    assert!(String::from_utf8_lossy(&yh.stdout).contains("Short YAML desc"));
+}
+
+#[test]
+fn e2e_parallel_matrix_and_fail_fast() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    std::fs::write(
+        root.join("vaelenv.yaml"),
+        r#"
+format_version: 1
+jobs:
+  a:
+    steps:
+      - use: vaeljs
+        run: |
+          import { sleep } from "vael:concurrency";
+          import { writeTextFile } from "vael:fs";
+          await sleep(250);
+          writeTextFile("a.txt", "a\n");
+  b:
+    steps:
+      - use: vaeljs
+        run: |
+          import { sleep } from "vael:concurrency";
+          import { writeTextFile } from "vael:fs";
+          await sleep(250);
+          writeTextFile("b.txt", "b\n");
+  m:
+    strategy:
+      max-parallel: 2
+      matrix:
+        target: [x, y, z]
+    steps:
+      - use: vaeljs
+        run: |
+          import { sleep } from "vael:concurrency";
+          import { env } from "vael:hearth";
+          import { writeTextFile } from "vael:fs";
+          await sleep(200);
+          const t = env.get("MATRIX_TARGET");
+          writeTextFile(`m-${t}.txt`, `${t}:${t}\n`);
+  join:
+    needs: [a, b, m]
+    steps:
+      - use: vaeljs
+        run: |
+          import { readTextFile, writeTextFile } from "vael:fs";
+          const txt = ["a.txt", "b.txt", "m-x.txt", "m-y.txt", "m-z.txt"].map((p) => readTextFile(p)).join("");
+          writeTextFile("joined.txt", txt);
+  ff_true:
+    strategy:
+      fail-fast: true
+      max-parallel: 1
+      matrix:
+        item: [first, second]
+    steps:
+      - use: portable
+        run: |
+          echo "${{ matrix.item }}" >> ff_true.log
+          if "${{ matrix.item }}" = "first" { exit 1 }
+  ff_false:
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        item: [first, second]
+    steps:
+      - use: portable
+        run: |
+          echo "${{ matrix.item }}" >> ff_false.log
+          if "${{ matrix.item }}" = "first" { exit 1 }
+"#,
+    )
+    .unwrap();
+
+    // Parallel execution: 2x0.25s + 3x0.20s across max 4 workers completes well under sequential ~1.1s.
+    let started = Instant::now();
+    assert_ok(
+        &run_vh(root, &["job", "run", "-j", "4", "join"], &[]),
+        "parallel diamond+matrix join",
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed.as_millis() < 950,
+        "expected parallel execution, took {elapsed:?}"
+    );
+    let joined = std::fs::read_to_string(root.join("joined.txt")).unwrap();
+    assert!(joined.contains("x:x") && joined.contains("y:y") && joined.contains("z:z"));
+
+    // fail_fast: true skips/cancels queued second cell when first fails.
+    let ff1 = run_vh(root, &["job", "run", "ff_true"], &[]);
+    assert!(!ff1.status.success());
+    assert_eq!(
+        std::fs::read_to_string(root.join("ff_true.log"))
+            .unwrap()
+            .trim(),
+        "first"
+    );
+
+    // fail_fast: false still executes second cell even though first failed.
+    let ff2 = run_vh(root, &["job", "run", "ff_false"], &[]);
+    assert!(!ff2.status.success());
+    let ff2_log = std::fs::read_to_string(root.join("ff_false.log")).unwrap();
+    assert!(
+        ff2_log.contains("first") && ff2_log.contains("second"),
+        "{ff2_log}"
+    );
+}
+
+const JS_HOOKS_MANIFEST: &str = r#"
+import { platform } from "vael:os";
+import { task, job } from "vael:tasks";
+import { writeTextFile } from "vael:fs";
+
+task("cond_fn", {
+  if: (ctx) => ctx.env.ENABLE === "1",
+  force: (ctx) => ctx.inputs.bypass === "yes",
+  run() {
+    writeTextFile("cond_fn.txt", "ran");
+  },
+});
+
+task("async_cond", {
+  async if(ctx) {
+    return ctx.inputs.mode === "deploy";
+  },
+  run(ctx) {
+    writeTextFile("async_cond.txt", ctx.inputs.mode);
+  },
+});
+
+task("str_parity", {
+  if: "env.STR_FLAG == 'yes'",
+  run() {
+    writeTextFile("str_parity.txt", "string-ok");
+  },
+});
+
+task("js_timeout", {
+  uses: platform === "windows" ? "cmd" : "bash",
+  async timeout() {
+    return 1;
+  },
+  run: platform === "windows" ? "ping -n 6 127.0.0.1 > nul" : "sleep 5",
+});
+
+job("recovery_job", {
+  steps: [
+    {
+      id: "fail_step",
+      uses: "portable",
+      run: "exit 2",
+    },
+    {
+      id: "normal_after",
+      if: (ctx) => ctx.env.RUN_NORMAL === "1",
+      run() {
+        writeTextFile("should_not_run.txt", "bad");
+      },
+    },
+    {
+      id: "js_cleanup",
+      if: (ctx) => ctx.failure,
+      run() {
+        writeTextFile("js_cleanup.txt", "cleaned-by-js-if");
+      },
+    },
+  ],
+});
+"#;
+
+#[test]
+fn e2e_js_if_force_timeout_function_hooks_and_string_parity() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    std::fs::write(root.join("vaelenv.ts"), JS_HOOKS_MANIFEST).unwrap();
+
+    // Function if=false -> skipped; force function=true -> overrides and runs.
+    assert_ok(&run_vh(root, &["run", "cond_fn"], &[]), "cond_fn skip");
+    assert!(!root.join("cond_fn.txt").exists());
+    assert_ok(
+        &run_vh(root, &["run", "-i", "bypass=yes", "cond_fn"], &[]),
+        "cond_fn forced by function",
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("cond_fn.txt")).unwrap(),
+        "ran"
+    );
+
+    // Async if predicate function.
+    assert_ok(
+        &run_vh(root, &["run", "-i", "mode=deploy", "async_cond"], &[]),
+        "async_cond",
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("async_cond.txt")).unwrap(),
+        "deploy"
+    );
+
+    // String predicate behaves identically to YAML.
+    assert_ok(
+        &run_vh(root, &["run", "-e", "STR_FLAG=yes", "str_parity"], &[]),
+        "str_parity",
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("str_parity.txt")).unwrap(),
+        "string-ok"
+    );
+
+    // Async JS timeout hook kills slow command cleanly in ~1s.
+    let t0 = Instant::now();
+    let timed = run_vh(root, &["run", "js_timeout"], &[]);
+    assert!(!timed.status.success(), "js_timeout must fail");
+    assert!(t0.elapsed().as_secs() < 4);
+
+    // JS `if: (ctx) => ctx.failure` recovery step runs after prior failure while normal fn step skips.
+    let rec = run_vh(
+        root,
+        &["job", "run", "-e", "RUN_NORMAL=1", "recovery_job"],
+        &[],
+    );
+    assert!(!rec.status.success());
+    assert!(!root.join("should_not_run.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(root.join("js_cleanup.txt")).unwrap(),
+        "cleaned-by-js-if"
+    );
+}
+
+#[cfg(unix)]
+fn isolation_manifest(extra_bin_str: &str) -> String {
+    format!(
+        r#"
+import {{ task, job }} from "vael:tasks";
+import {{ writeTextFile }} from "vael:fs";
+
+task("emitter", {{
+  uses: "bash",
+  run: `
+export LOCAL_LEAK="should-not-leak"
+echo "::add-mask::super-secret-xyz"
+echo "secret check: super-secret-xyz"
+echo "::set-output name=cmdOut::cmd-val"
+echo "::set-env name=SHARED_CMD::from-cmd"
+echo "FILE_ENV=from-file" >> "$VH_ENV"
+{{
+  echo "HEREDOC_VAR<<EOF"
+  echo "line1"
+  echo "line2"
+  echo "EOF"
+}} >> "$VH_ENV"
+echo "fileOut=file-val" >> "$VH_OUTPUT"
+echo "{extra_bin_str}" >> "$VH_PATH"
+`,
+}});
+
+task("js_emitter", {{
+  needs: ["emitter"],
+  run(ctx) {{
+    ctx.env.set("JS_LOCAL_LEAK", "js-no-leak");
+    ctx.exportEnv("JS_EXPORTED", "from-js-export");
+    ctx.addMask("js-secret-999");
+    console.log("js log js-secret-999");
+    return {{ fromRet: "ret-ok" }};
+  }},
+}});
+
+job("isolation_pipeline", {{
+  steps: [
+    "emitter",
+    "js_emitter",
+    {{
+      id: "verify_bash",
+      uses: "bash",
+      run: `
+vh-custom-hello > result.txt
+printf 'LEAK=%s|JS_LEAK=%s|CMD_OUT=%s|FILE_OUT=%s|JS_EXP=%s|MULTI=%s\n' \
+  "\${{LOCAL_LEAK:-none}}" \
+  "\${{JS_LOCAL_LEAK:-none}}" \
+  "$SHARED_CMD" \
+  "unused" \
+  "$JS_EXPORTED" \
+  "\$(printf '%s' "$HEREDOC_VAR" | tr '\n' ',')" >> result.txt
+`,
+    }},
+    {{
+      id: "verify_js",
+      run(ctx) {{
+        writeTextFile("js_verify.txt", [
+          ctx.env.get("LOCAL_LEAK") ?? "none",
+          ctx.env.get("JS_LOCAL_LEAK") ?? "none",
+          ctx.env.get("SHARED_CMD") ?? "none",
+          ctx.env.get("FILE_ENV") ?? "none",
+          ctx.env.get("JS_EXPORTED") ?? "none",
+          ctx.outputs.emitter.cmdOut,
+          ctx.outputs.emitter.fileOut,
+          ctx.outputs.js_emitter.fromRet,
+        ].join("|"));
+      }},
+    }},
+  ],
+}});
+"#
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn e2e_subprocess_isolation_command_logging_and_file_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    let extra_bin = root.join("custom-bin");
+    std::fs::create_dir_all(&extra_bin).unwrap();
+    let tool_path = extra_bin.join("vh-custom-hello");
+    std::fs::write(
+        &tool_path,
+        "#!/bin/sh\necho \"tool-ran:$SHARED_CMD:$FILE_ENV\"\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tool_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let script = isolation_manifest(&extra_bin.to_string_lossy());
+    std::fs::write(root.join("vaelenv.ts"), script).unwrap();
+
+    let out = run_vh(root, &["job", "run", "isolation_pipeline"], &[]);
+    assert_ok(&out, "isolation_pipeline");
+
+    let stdout_txt = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout_txt.contains("super-secret-xyz"), "{stdout_txt}");
+    assert!(!stdout_txt.contains("js-secret-999"), "{stdout_txt}");
+    assert!(stdout_txt.contains("[REDACTED]"), "{stdout_txt}");
+
+    let bash_res = std::fs::read_to_string(root.join("result.txt")).unwrap();
+    assert!(
+        bash_res.contains("tool-ran:from-cmd:from-file"),
+        "{bash_res}"
+    );
+    assert!(
+        bash_res.contains("LEAK=none|JS_LEAK=none|CMD_OUT=from-cmd|FILE_OUT=unused|JS_EXP=from-js-export|MULTI=line1,line2"),
+        "{bash_res}"
+    );
+
+    let js_res = std::fs::read_to_string(root.join("js_verify.txt")).unwrap();
+    assert_eq!(
+        js_res,
+        "none|none|from-cmd|from-file|from-js-export|cmd-val|file-val|ret-ok"
+    );
+}
+
+fn dsc_manifest() -> &'static str {
+    r#"
+import { task, job } from "vael:tasks";
+import { writeTextFile, readTextFile } from "vael:fs";
+
+task("normal", {
+  run() {
+    writeTextFile("normal-ran.txt", "yes");
+  },
+});
+
+task("ensure_config", {
+  state: true,
+  async if(ctx) {
+    return ctx.state.get("applied") !== "v1";
+  },
+  run(ctx) {
+    let n = 0;
+    try { n = Number(readTextFile("config-runs.txt").trim()); } catch (_) {}
+    writeTextFile("config-runs.txt", String(n + 1));
+    ctx.state.set("applied", "v1");
+    return { scope: ctx.meta.stateScope };
+  },
+});
+
+task("yaml_state", {
+  state: true,
+  use: "bash",
+  if: "state.ready != 'yes'",
+  run: `
+    echo "tick" >> counter.txt
+    echo "::set-state name=ready::yes"
+  `,
+});
+
+job("provision", {
+  steps: ["ensure_config"],
+});
+"#
+}
+
+#[test]
+fn e2e_stateful_dsc_tasks_and_scopes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("vaelenv.ts"), dsc_manifest()).unwrap();
+
+    let first = run_vh(root, &["--format", "json", "state", "apply"], &[]);
+    assert_ok(&first, "first state apply");
+    let first_json: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
+    let names: Vec<&str> = first_json["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(
+        !names.contains(&"normal"),
+        "non-stateful task ran: {names:?}"
+    );
+    assert!(names.contains(&"ensure_config") && names.contains(&"yaml_state"));
+    assert_eq!(
+        std::fs::read_to_string(root.join("config-runs.txt")).unwrap(),
+        "1"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("counter.txt"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+
+    let second = run_vh(root, &["--format", "json", "state", "apply"], &[]);
+    assert_ok(&second, "second converged state apply");
+    let second_json: serde_json::Value = serde_json::from_slice(&second.stdout).unwrap();
+    for t in second_json["tasks"].as_array().unwrap() {
+        assert_eq!(
+            t["outcome"], "skipped",
+            "expected skipped on convergence: {t}"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(root.join("counter.txt"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+
+    let get_out = run_vh(
+        root,
+        &["state", "get", "default/ensure_config", "applied"],
+        &[],
+    );
+    assert_ok(&get_out, "state get");
+    assert_eq!(String::from_utf8_lossy(&get_out.stdout).trim(), "v1");
+
+    let list_out = run_vh(root, &["--format", "json", "state", "list"], &[]);
+    assert_ok(&list_out, "state list");
+    let list_json: serde_json::Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    assert_eq!(list_json["default/yaml_state"]["ready"], "yes");
+
+    assert_ok(
+        &run_vh(root, &["job", "run", "provision"], &[]),
+        "job provision",
+    );
+    let job_get = run_vh(
+        root,
+        &["state", "get", "default/provision/ensure_config", "applied"],
+        &[],
+    );
+    assert_ok(&job_get, "job-scoped state get");
+    assert_eq!(String::from_utf8_lossy(&job_get.stdout).trim(), "v1");
+
+    assert_ok(
+        &run_vh(
+            root,
+            &["state", "set", "default/ensure_config", "applied", "v0"],
+            &[],
+        ),
+        "drift inject",
+    );
+    assert_ok(&run_vh(root, &["state", "apply"], &[]), "re-converge");
+    assert_eq!(
+        std::fs::read_to_string(root.join("config-runs.txt")).unwrap(),
+        "3"
+    );
+
+    assert_ok(
+        &run_vh(root, &["state", "clear", "default/ensure_config"], &[]),
+        "state clear",
+    );
+    let after_clear = run_vh(
+        root,
+        &["state", "get", "default/ensure_config", "applied"],
+        &[],
+    );
+    assert!(
+        !after_clear.status.success(),
+        "expected not found after clear"
+    );
+}
+
+fn create_fake_choco(root: &Path) -> std::ffi::OsString {
+    let bin_dir = root.join("fake-bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let db = root.join("choco-installed.txt");
+    let log = root.join("choco-log.txt");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let choco = bin_dir.join("choco");
+        let script = format!(
+            "#!/bin/sh\nset -e\ncase \"$1\" in\n  install)\n    echo \"$*\" >> '{}'\n    echo \"$2|1.9.0\" >> '{}'\n    ;;\n  list)\n    if [ -f '{}' ]; then cat '{}'; fi\n    ;;\nesac\n",
+            log.display(),
+            db.display(),
+            db.display(),
+            db.display(),
+        );
+        std::fs::write(&choco, script).unwrap();
+        std::fs::set_permissions(&choco, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        let choco = bin_dir.join("choco.cmd");
+        let script = format!(
+            "@echo off\r\nif \"%~1\"==\"install\" (\r\n  >>\"{}\" echo %*\r\n  >>\"{}\" echo %~2^|1.9.0\r\n  exit /b 0\r\n)\r\nif \"%~1\"==\"list\" (\r\n  if exist \"{}\" type \"{}\"\r\n  exit /b 0\r\n)\r\nexit /b 0\r\n",
+            log.display(),
+            db.display(),
+            db.display(),
+            db.display(),
+        );
+        std::fs::write(&choco, script).unwrap();
+    }
+    let existing = std::env::var_os("PATH").unwrap_or_default();
+    let paths: Vec<std::path::PathBuf> = std::iter::once(bin_dir)
+        .chain(std::env::split_paths(&existing))
+        .collect();
+    std::env::join_paths(paths).unwrap()
+}
+
+#[test]
+fn e2e_ospm_registry_choco_and_dsc_convergence() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let path_env = create_fake_choco(root);
+    let path_env_str = path_env.to_string_lossy().into_owned();
+
+    std::fs::write(
+        root.join("vaelenv.ts"),
+        r#"
+import { task } from "vael:tasks";
+import { ospm } from "vael:tools";
+import { has as ospmHas } from "vael:ospm";
+
+task("install_terraform", {
+  state: true,
+  async if(ctx) {
+    const choco = ospm.find("choco");
+    if (!choco || !ospmHas("choco")) {
+      return false;
+    }
+    const present = await choco.isInstalled("terraform");
+    return !present || ctx.state.get("terraform") !== "installed";
+  },
+  async run(ctx) {
+    const choco = ospm.find("choco");
+    if (!choco) {
+      throw new Error("choco unavailable");
+    }
+    const res = await choco.install("terraform@latest");
+    ctx.state.set("terraform", "installed");
+    return { manager: res.manager, ok: res.ok };
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    let first = run_vh(
+        root,
+        &["--format", "json", "state", "apply"],
+        &[("PATH", &path_env_str)],
+    );
+    assert_ok(&first, "ospm choco state apply");
+    let first_json: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(first_json["tasks"][0]["outcome"], "succeeded");
+    let choco_log = std::fs::read_to_string(root.join("choco-log.txt")).unwrap();
+    assert_eq!(
+        choco_log.lines().collect::<Vec<_>>(),
+        vec!["install terraform -y"]
+    );
+
+    let state_val = run_vh(
+        root,
+        &["state", "get", "default/install_terraform", "terraform"],
+        &[("PATH", &path_env_str)],
+    );
+    assert_ok(&state_val, "ospm state get");
+    assert_eq!(
+        String::from_utf8_lossy(&state_val.stdout).trim(),
+        "installed"
+    );
+
+    let second = run_vh(
+        root,
+        &["--format", "json", "state", "apply"],
+        &[("PATH", &path_env_str)],
+    );
+    assert_ok(&second, "ospm choco second state apply");
+    let second_json: serde_json::Value = serde_json::from_slice(&second.stdout).unwrap();
+    assert_eq!(second_json["tasks"][0]["outcome"], "skipped");
+    let choco_log_after = std::fs::read_to_string(root.join("choco-log.txt")).unwrap();
+    assert_eq!(choco_log_after.lines().count(), 1);
+
+    let strict_out = run_vh(
+        root,
+        &[
+            "--strict-trust",
+            "--format",
+            "json",
+            "state",
+            "apply",
+            "--force",
+        ],
+        &[("PATH", &path_env_str)],
+    );
+    assert!(
+        !strict_out.status.success(),
+        "expected strict-trust capability denial"
+    );
+    let strict_combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&strict_out.stdout),
+        String::from_utf8_lossy(&strict_out.stderr)
+    );
+    assert!(
+        strict_combined.contains("VH501"),
+        "missing VH501 in:\n{strict_combined}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn e2e_task_context_exec_helpers_inherit_cwd_and_env() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let sub = root.join("subwork/nested");
+    std::fs::create_dir_all(&sub).unwrap();
+
+    std::fs::write(
+        root.join("vaelenv.ts"),
+        r#"
+import { defineConfig } from "vael:hearth";
+import { task } from "vael:tasks";
+
+defineConfig({
+  env: {
+    PROJ_TOKEN: "proj-ctx-ok",
+  },
+});
+
+task("exec_helpers", {
+  cwd: "subwork",
+  env: {
+    TASK_TOKEN: "task-ctx-ok",
+  },
+  async run(ctx) {
+    ctx.env.set("MUTATED_TOKEN", "live-ctx-ok");
+
+    const syncOut = ctx
+      .outputSync("/bin/sh", ["-c", "printf '%s|%s|%s|%s' \"$(pwd)\" \"$PROJ_TOKEN\" \"$TASK_TOKEN\" \"$MUTATED_TOKEN\""])
+      .validate();
+    const asyncOut = (
+      await ctx
+        .cmd("/bin/sh")
+        .arg("-c")
+        .arg("printf '%s' \"$(pwd)\"")
+        .cwd("nested")
+        .output()
+    ).validate();
+    const statusSync = ctx.runSync("/bin/sh", ["-c", "test -d nested"]);
+    const statusAsync = await ctx.run("/bin/sh", ["-c", "test \"$TASK_TOKEN\" = task-ctx-ok"]);
+
+    const child = ctx.spawn("/bin/cat", { stdin: "piped", stdout: "piped" });
+    await child.writeStdin("streamed-ok");
+    child.closeStdin();
+    const spawned = (await child.waitWithOutput()).validate();
+
+    return {
+      syncOut: syncOut.text(),
+      nestedCwd: asyncOut.text(),
+      runOk: String(statusSync.success && statusAsync.success),
+      spawned: spawned.text(),
+    };
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    let out = run_vh(root, &["--format", "json", "run", "exec_helpers"], &[]);
+    assert_ok(&out, "vh run exec_helpers");
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let outputs = &json["tasks"][0]["outputs"];
+    let canon_subwork = std::fs::canonicalize(root.join("subwork")).unwrap();
+    let canon_nested = std::fs::canonicalize(&sub).unwrap();
+    assert_eq!(
+        outputs["syncOut"],
+        format!(
+            "{}|proj-ctx-ok|task-ctx-ok|live-ctx-ok",
+            canon_subwork.display()
+        )
+    );
+    assert_eq!(outputs["nestedCwd"], canon_nested.display().to_string());
+    assert_eq!(outputs["runOk"], "true");
+    assert_eq!(outputs["spawned"], "streamed-ok");
+}
+
+#[test]
+fn e2e_vael_db_and_migrate_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mig_dir = root.join("migrations");
+    std::fs::create_dir_all(&mig_dir).unwrap();
+    std::fs::write(
+        mig_dir.join("0001_init.up.sql"),
+        "CREATE TABLE tasks_log (id INTEGER PRIMARY KEY AUTOINCREMENT, label TEXT NOT NULL);\n",
+    )
+    .unwrap();
+    std::fs::write(
+        mig_dir.join("0001_init.down.sql"),
+        "DROP TABLE tasks_log;\n",
+    )
+    .unwrap();
+
+    std::fs::write(
+        root.join("vaelenv.ts"),
+        r#"
+import { openSqlite } from "vael:db";
+import { up } from "vael:db/migrate";
+import { task } from "vael:tasks";
+
+task("db_job", {
+  async run() {
+    const db = await openSqlite("state.db");
+    const apply = await up(db, "migrations");
+    await db.transaction(async (tx) => {
+      await tx.insertInto("tasks_log").values([{ label: "alpha" }, { label: "beta" }]).execute();
+    });
+    const rows = await db.from("tasks_log").select("label").all();
+    await db.close();
+    return {
+      applied: String(apply.appliedCount),
+      labels: rows.map((r) => String(r.label)).join(","),
+    };
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    let out = run_vh(root, &["--format", "json", "run", "db_job"], &[]);
+    assert_ok(&out, "vh run db_job");
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let outputs = &json["tasks"][0]["outputs"];
+    assert_eq!(outputs["applied"], "1");
+    assert_eq!(outputs["labels"], "alpha,beta");
+}
+
+#[allow(clippy::too_many_lines)]
+#[test]
+fn e2e_direct_input_flags_selection_positionals_jobs_and_input_env_vars() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    std::fs::write(
+        root.join("vaelenv.ts"),
+        r#"
+import { task, job, getInput } from "vael:tasks";
+import { writeTextFile } from "vael:fs";
+
+task("deploy", {
+  desc: "Deploy with direct flags and INPUT_* env injection",
+  inputs: {
+    targetRegion: {
+      type: "string",
+      short: "t",
+      required: true,
+      desc: "Cloud region",
+    },
+    env: {
+      type: "string",
+      default: "staging",
+      selection: ["dev", "staging", "prod"],
+      desc: "Environment",
+    },
+    dry_run: {
+      type: "bool",
+      default: false,
+      desc: "Preview changes",
+    },
+    tag: {
+      type: "string",
+      repeatable: true,
+      desc: "Metadata tags",
+    },
+  },
+  run(ctx) {
+    return {
+      env: getInput("env") ?? "",
+      region: ctx.getInput("targetRegion") ?? "",
+      dry: ctx.getInput("dry_run") ?? "",
+      tags: ctx.getInput("tag") ?? "",
+      envRegion: ctx.env.get("INPUT_TARGET_REGION") ?? "",
+      envName: ctx.env.get("INPUT_ENV") ?? "",
+      envDry: ctx.env.get("INPUT_DRY_RUN") ?? "",
+      envTag: ctx.env.get("INPUT_TAG") ?? "",
+      args: ctx.args.join(","),
+    };
+  },
+});
+
+task("portable_env", {
+  desc: "Verify automatic INPUT_* env vars inside portable runner",
+  inputs: {
+    serviceName: { type: "string", position: 0, required: true, desc: "Service name" },
+    no_restore: { type: "bool", default: false, desc: "Skip restore" },
+  },
+  use: "portable",
+  run: 'echo "$INPUT_SERVICE_NAME:$INPUT_NO_RESTORE:$1" > portable-input.txt',
+});
+
+job("release", {
+  desc: "Release job with top-level inputs",
+  inputs: {
+    channel: { type: "string", selection: ["alpha", "beta", "stable"], default: "beta" },
+    publish_notes: { type: "bool", default: true },
+  },
+  steps: [
+    {
+      id: "emit",
+      run(ctx) {
+        writeTextFile(
+          "job-release.txt",
+          `${ctx.inputs.channel}|${ctx.inputs.publish_notes}|${ctx.env.get("INPUT_CHANNEL")}|${ctx.env.get("INPUT_PUBLISH_NOTES")}`,
+        );
+      },
+    },
+  ],
+});
+"#,
+    )
+    .unwrap();
+
+    // 1. Direct shorthand `--target-region prod-us --env prod --dry-run --tag a --tag b -- --raw`
+    let direct = run_vh(
+        root,
+        &[
+            "--format",
+            "json",
+            "deploy",
+            "--target-region",
+            "prod-us",
+            "--env",
+            "prod",
+            "--dry-run",
+            "--tag",
+            "v1",
+            "--tag=hotfix",
+            "--",
+            "--extra-arg",
+        ],
+        &[],
+    );
+    assert_ok(&direct, "direct flags on vh deploy");
+    let d_json: serde_json::Value = serde_json::from_slice(&direct.stdout).unwrap();
+    let d_out = &d_json["tasks"][0]["outputs"];
+    assert_eq!(d_out["env"], "prod");
+    assert_eq!(d_out["region"], "prod-us");
+    assert_eq!(d_out["dry"], "true");
+    assert_eq!(d_out["tags"], r#"["v1","hotfix"]"#);
+    assert_eq!(d_out["envRegion"], "prod-us");
+    assert_eq!(d_out["envName"], "prod");
+    assert_eq!(d_out["envDry"], "true");
+    assert_eq!(d_out["envTag"], r#"["v1","hotfix"]"#);
+    assert_eq!(d_out["args"], "--extra-arg");
+
+    // 2. `vh run deploy` with short flag `-t`, `--no-dry-run` boolean negation, and `--env=dev`.
+    let neg = run_vh(
+        root,
+        &[
+            "run",
+            "deploy",
+            "-t",
+            "eu-west",
+            "--env=dev",
+            "--no-dry-run",
+            "--format",
+            "json",
+        ],
+        &[],
+    );
+    assert_ok(&neg, "vh run deploy -t --no-dry-run");
+    let n_json: serde_json::Value = serde_json::from_slice(&neg.stdout).unwrap();
+    let n_out = &n_json["tasks"][0]["outputs"];
+    assert_eq!(n_out["region"], "eu-west");
+    assert_eq!(n_out["env"], "dev");
+    assert_eq!(n_out["dry"], "false");
+    assert_eq!(n_out["envDry"], "false");
+
+    // 3. Selection validation rejects unlisted choice with VH202.
+    let bad_choice = run_vh(root, &["deploy", "-t", "us", "--env", "canary"], &[]);
+    assert!(!bad_choice.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_choice.stderr).contains("VH202"),
+        "{}",
+        String::from_utf8_lossy(&bad_choice.stderr)
+    );
+
+    // 4. Unknown flag before `--` is rejected when task declares parameters.
+    let unknown_flag = run_vh(root, &["deploy", "-t", "us", "--bogus"], &[]);
+    assert!(!unknown_flag.status.success());
+    assert!(
+        String::from_utf8_lossy(&unknown_flag.stderr).contains("VH202"),
+        "{}",
+        String::from_utf8_lossy(&unknown_flag.stderr)
+    );
+
+    // 5. Positional input (`position: 0`) + `--no-restore` boolean + `INPUT_*` in portable script + `--` passthrough.
+    let pos_res = run_vh(
+        root,
+        &["portable_env", "billing-api", "--no-restore", "--", "arg1"],
+        &[],
+    );
+    assert_ok(&pos_res, "positional input + portable INPUT_*");
+    assert_eq!(
+        std::fs::read_to_string(root.join("portable-input.txt"))
+            .unwrap()
+            .trim(),
+        "billing-api:true:arg1"
+    );
+
+    // 6. Rich help output shows CLI flags, choices, and env vars for both tasks and jobs.
+    let task_help = run_vh(root, &["deploy", "--help"], &[]);
+    assert_ok(&task_help, "deploy --help");
+    let th_out = String::from_utf8_lossy(&task_help.stdout);
+    assert!(th_out.contains("--target-region"), "{th_out}");
+    assert!(th_out.contains("--no-dry-run"), "{th_out}");
+    assert!(th_out.contains("choices=dev|staging|prod"), "{th_out}");
+    assert!(th_out.contains("[env: INPUT_TARGET_REGION]"), "{th_out}");
+
+    let job_help = run_vh(root, &["job", "run", "release", "--help"], &[]);
+    assert_ok(&job_help, "job run release --help");
+    let jh_out = String::from_utf8_lossy(&job_help.stdout);
+    assert!(jh_out.contains("--channel"), "{jh_out}");
+    assert!(jh_out.contains("--no-publish-notes"), "{jh_out}");
+
+    // 7. Job-level inputs via direct CLI flags (`vh job run release --channel stable --no-publish-notes`).
+    let job_res = run_vh(
+        root,
+        &[
+            "job",
+            "run",
+            "release",
+            "--channel",
+            "stable",
+            "--no-publish-notes",
+        ],
+        &[],
+    );
+    assert_ok(&job_res, "job run with direct flags");
+    assert_eq!(
+        std::fs::read_to_string(root.join("job-release.txt")).unwrap(),
+        "stable|false|stable|false"
     );
 }

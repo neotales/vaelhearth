@@ -58,11 +58,11 @@ tasks:
 ### TypeScript Entry Point (`.vaelenv.ts` / `vaelenv.ts`)
 
 ```ts
-import { defineEnv } from "vael:hearth";
+import { defineConfig } from "vael:hearth";
 import { ensureTool } from "vael:tools";
 import { get as getSecret } from "vael:vaults";
 
-export default defineEnv({
+export default defineConfig({
   env: {
     APP_ENV: "development",
   },
@@ -90,6 +90,19 @@ APP_ENV=development
 HOST=localhost
 PORT=8080
 ```
+
+## Workspace Crates & Documentation
+
+- **JavaScript / TypeScript API Docs (`vael:*` authored in this repo):** [`docs/js-api/README.md`](docs/js-api/README.md) (`vael:hearth`, `vael:tasks`, `vael:tools`, `vael:ospm`, `vael:vaults`, `vael:inventory`, `vael:cron`, `vael:exec.shellSync`)
+- **Tooling & Vaults Guides:** [`docs/tools.md`](docs/tools.md) (declarative tools vs `vael:ospm` package managers & supported backends) and [`docs/vaults.md`](docs/vaults.md) (supported `age-*` vault drivers, `nv://` URIs, redaction, and `rs-vaults` roadmap)
+- **TypeScript IntelliSense, External Modules & VS Code Roadmap:** [`docs/ide-setup.md`](docs/ide-setup.md) (`vh types`, `tsconfig.json`, opt-in `npm:`/`gh:`, and `node:*` policy), [`examples/ts-intellisense/`](examples/ts-intellisense/README.md), and [`docs/TODO.md`](docs/TODO.md) (planned VS Code / OpenVSX extension for VS Code & forks)
+- **Shared Module Crates (reusable for `vaelflow` & other VaelJS hosts):**
+  - [`crates/vael-mod-ospm`](crates/vael-mod-ospm/README.md) — `vael:tools` & `vael:ospm` host modules (`ToolHostBridge`, `OspmHostBridge`)
+  - [`crates/vael-mod-tasks`](crates/vael-mod-tasks/README.md) — `vael:tasks` host module & JS task/job parsers
+  - [`crates/vael-mod-vaults`](crates/vael-mod-vaults/README.md) — `vael:vaults` host module & `VaultHostBridge`
+- **Core & CLI Crates:**
+  - [`apps/vhearth`](apps/vhearth/README.md) — `vhearth` / `vh` CLI
+  - [`crates/vaelhearth-core`](crates/vaelhearth-core/README.md), [`crates/vaelhearth-policy`](crates/vaelhearth-policy/README.md), [`crates/vaelhearth-config`](crates/vaelhearth-config/README.md), [`crates/vaelhearth-js`](crates/vaelhearth-js/README.md), [`crates/vaelhearth-runtime`](crates/vaelhearth-runtime/README.md), [`crates/vaelhearth-tools`](crates/vaelhearth-tools/README.md), [`crates/vaelhearth-vaults`](crates/vaelhearth-vaults/README.md)
 
 ## Branches
 

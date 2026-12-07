@@ -176,7 +176,7 @@ fn export_formats_and_ts_eval_cache_invalidation_work() {
     std::fs::write(dir.path().join("helper.ts"), "export const val = \"v1\";\n").unwrap();
     std::fs::write(
         dir.path().join(".vaelenv.ts"),
-        "import { defineEnv } from \"vael:hearth\";\nimport { val } from \"./helper.ts\";\nexport default defineEnv({\n  env: { VER: val },\n  tasks: { hello: { use: \"exec\", run: \"true\" } },\n});\n",
+        "import { defineConfig } from \"vael:hearth\";\nimport { val } from \"./helper.ts\";\nexport default defineConfig({\n  env: { VER: val },\n  tasks: { hello: { use: \"exec\", run: \"true\" } },\n});\n",
     )
     .unwrap();
 

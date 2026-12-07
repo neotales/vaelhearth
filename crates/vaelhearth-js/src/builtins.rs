@@ -1,13 +1,14 @@
 //! Built-in `vael:*` standard library modules shared with `VaelJS` (`vaeljs-builtins`
 //! and `vaeljs-std`) — strictly `vael:*`-only with zero `node:*`, `npm:`, or remote URLs.
 
+use std::cell::RefCell;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rquickjs::function::Opt;
-use rquickjs::{Array, Ctx, Function, Object, Result, TypedArray, Value};
+use rquickjs::{Array, Ctx, Exception, Function, Object, Result, TypedArray, Value};
 use vaelhearth_policy::Capability;
 use vaeljs_std::exec::{CommandSpec, exec_sync, run_sync, which, which_all};
 use vaeljs_std::fs::{
@@ -39,8 +40,20 @@ pub const BUILTINS: &[BuiltinEntry] = &[
         exports: vaeljs_builtins::assert::EXPORTS,
     },
     BuiltinEntry {
+        specifier: vaeljs_builtins::chars::SPECIFIER,
+        exports: vaeljs_builtins::chars::EXPORTS,
+    },
+    BuiltinEntry {
+        specifier: vaeljs_builtins::concurrency::SPECIFIER,
+        exports: vaeljs_builtins::concurrency::EXPORTS,
+    },
+    BuiltinEntry {
         specifier: vaeljs_builtins::console::SPECIFIER,
         exports: vaeljs_builtins::console::EXPORTS,
+    },
+    BuiltinEntry {
+        specifier: vaeljs_builtins::error::SPECIFIER,
+        exports: vaeljs_builtins::error::EXPORTS,
     },
     BuiltinEntry {
         specifier: vaeljs_builtins::fmt::SPECIFIER,
@@ -69,6 +82,26 @@ pub const BUILTINS: &[BuiltinEntry] = &[
     BuiltinEntry {
         specifier: vaeljs_builtins::path::SPECIFIER,
         exports: vaeljs_builtins::path::EXPORTS,
+    },
+    BuiltinEntry {
+        specifier: vaeljs_builtins::resilience::SPECIFIER,
+        exports: vaeljs_builtins::resilience::EXPORTS,
+    },
+    BuiltinEntry {
+        specifier: vaeljs_builtins::resilience::HTTP_SPECIFIER,
+        exports: vaeljs_builtins::resilience::HTTP_EXPORTS,
+    },
+    BuiltinEntry {
+        specifier: vaeljs_builtins::results::SPECIFIER,
+        exports: vaeljs_builtins::results::EXPORTS,
+    },
+    BuiltinEntry {
+        specifier: vaeljs_builtins::slices::SPECIFIER,
+        exports: vaeljs_builtins::slices::EXPORTS,
+    },
+    BuiltinEntry {
+        specifier: vaeljs_builtins::strings::SPECIFIER,
+        exports: vaeljs_builtins::strings::EXPORTS,
     },
     BuiltinEntry {
         specifier: "vael:os",
@@ -119,6 +152,26 @@ pub const BUILTINS: &[BuiltinEntry] = &[
         specifier: vaeljs_std::ssh::SPECIFIER,
         exports: &["connectSync", "client"],
     },
+    BuiltinEntry {
+        specifier: "vael:crypto",
+        exports: crate::builtin_crypto::CRYPTO_EXPORTS,
+    },
+    BuiltinEntry {
+        specifier: vaeljs_std::archive::SPECIFIER,
+        exports: crate::builtin_archive::ARCHIVE_EXPORTS,
+    },
+    BuiltinEntry {
+        specifier: vaeljs_std::fetch::MODULE_SPECIFIER,
+        exports: crate::builtin_fetch::FETCH_EXPORTS,
+    },
+    BuiltinEntry {
+        specifier: vaeljs_builtins::db::SPECIFIER,
+        exports: vaeljs_builtins::db::EXPORTS,
+    },
+    BuiltinEntry {
+        specifier: vaeljs_builtins::db::MIGRATE_SPECIFIER,
+        exports: vaeljs_builtins::db::MIGRATE_EXPORTS,
+    },
 ];
 
 /// Finds a built-in descriptor by canonical specifier.
@@ -157,19 +210,59 @@ pub fn install_builtins<'js>(
         let stdout = host.stdout.clone();
         let stderr = host.stderr.clone();
         let redactor = host.redactor.clone();
+        let outputs_ref = Rc::clone(&host.outputs);
+        let env_export_ref = Rc::clone(&host.exported_env);
+        let paths_ref = Rc::clone(&host.added_paths);
+        let state_bridge_ref = host.state_bridge.clone();
+        let state_scope_ref = host.state_scope.clone();
         cfg.set(
             "print",
             Function::new(
                 ctx.clone(),
                 move |_ctx: Ctx<'js>, text: Opt<String>, is_err: Opt<bool>| -> Result<()> {
                     if let Some(raw) = text.0 {
-                        let scrubbed = redactor.redact_text(&raw);
-                        write_stream(
-                            stdout.as_ref(),
-                            stderr.as_ref(),
-                            &scrubbed,
-                            is_err.0.unwrap_or(false),
-                        );
+                        let err_stream = is_err.0.unwrap_or(false);
+                        if err_stream {
+                            let scrubbed = redactor.redact_text(&raw);
+                            write_stream(stdout.as_ref(), stderr.as_ref(), &scrubbed, true);
+                            return Ok(());
+                        }
+                        let mut forward = String::new();
+                        for chunk in raw.split_inclusive('\n') {
+                            if let Some(cmd) =
+                                vaelhearth_core::commands::parse_workflow_command(chunk)
+                            {
+                                match cmd {
+                                    vaelhearth_core::WorkflowCommand::AddMask(s) => {
+                                        redactor.register(s);
+                                    }
+                                    vaelhearth_core::WorkflowCommand::AddPath(p) => {
+                                        paths_ref.borrow_mut().push(p);
+                                    }
+                                    vaelhearth_core::WorkflowCommand::SetOutput { name, value } => {
+                                        outputs_ref.borrow_mut().insert(name, value);
+                                    }
+                                    vaelhearth_core::WorkflowCommand::SetEnv { name, value } => {
+                                        env_export_ref.borrow_mut().insert(name, value);
+                                    }
+                                    vaelhearth_core::WorkflowCommand::SetState { name, value } => {
+                                        if let Some(sb) = &state_bridge_ref {
+                                            let _ = sb.set(
+                                                &state_scope_ref,
+                                                &name,
+                                                serde_json::Value::String(value),
+                                            );
+                                        }
+                                    }
+                                }
+                            } else {
+                                forward.push_str(chunk);
+                            }
+                        }
+                        if !forward.is_empty() {
+                            let scrubbed = redactor.redact_text(&forward);
+                            write_stream(stdout.as_ref(), stderr.as_ref(), &scrubbed, false);
+                        }
                     }
                     Ok(())
                 },
@@ -280,11 +373,53 @@ pub fn install_builtins<'js>(
     modules_map.set(vaeljs_builtins::uuid::V4_SPECIFIER, uuid_v4)?;
     modules_map.set(vaeljs_builtins::uuid::V7_SPECIFIER, uuid_v7)?;
 
-    // FS, Exec, Template, SSH
+    // FS, Exec, Template, SSH, Crypto, Archive, Fetch
     modules_map.set(vaeljs_std::fs::SPECIFIER, build_fs_object(ctx, host)?)?;
     modules_map.set(vaeljs_std::exec::SPECIFIER, build_exec_object(ctx, host)?)?;
     modules_map.set("vael:template", build_template_object(ctx)?)?;
     modules_map.set(vaeljs_std::ssh::SPECIFIER, build_ssh_object(ctx, host)?)?;
+    modules_map.set(
+        "vael:crypto",
+        crate::builtin_crypto::build_crypto_object(ctx)?,
+    )?;
+    modules_map.set(
+        vaeljs_std::archive::SPECIFIER,
+        crate::builtin_archive::build_archive_object(ctx, host)?,
+    )?;
+    modules_map.set(
+        vaeljs_std::fetch::MODULE_SPECIFIER,
+        crate::builtin_fetch::build_fetch_object(ctx, host)?,
+    )?;
+
+    // Error, Results, Concurrency, Resilience (+ http)
+    let error_obj = build_error_object(ctx)?;
+    let results_obj = build_results_object(ctx, &error_obj)?;
+    let concurrency_obj = build_concurrency_object(ctx, &error_obj, &results_obj, &host.timers)?;
+    let (resilience_obj, resilience_http_obj) =
+        build_resilience_objects(ctx, &error_obj, &results_obj, &concurrency_obj)?;
+    modules_map.set(vaeljs_builtins::error::SPECIFIER, error_obj)?;
+    modules_map.set(vaeljs_builtins::results::SPECIFIER, results_obj)?;
+    modules_map.set(vaeljs_builtins::concurrency::SPECIFIER, concurrency_obj)?;
+    modules_map.set(vaeljs_builtins::resilience::SPECIFIER, resilience_obj)?;
+    modules_map.set(
+        vaeljs_builtins::resilience::HTTP_SPECIFIER,
+        resilience_http_obj,
+    )?;
+
+    // Chars, Slices, Strings
+    let chars_obj = build_chars_object(ctx)?;
+    let slices_obj = build_slices_object(ctx, &chars_obj)?;
+    modules_map.set(vaeljs_builtins::chars::SPECIFIER, chars_obj)?;
+    modules_map.set(vaeljs_builtins::slices::SPECIFIER, slices_obj)?;
+    modules_map.set(
+        vaeljs_builtins::strings::SPECIFIER,
+        build_strings_object(ctx)?,
+    )?;
+
+    // Database (vael:db, vael:db/migrate)
+    let (db_obj, db_migrate_obj) = crate::builtin_db::install_db_modules(ctx, host)?;
+    modules_map.set(vaeljs_builtins::db::SPECIFIER, db_obj)?;
+    modules_map.set(vaeljs_builtins::db::MIGRATE_SPECIFIER, db_migrate_obj)?;
 
     Ok(())
 }
@@ -1122,4 +1257,332 @@ fn build_ssh_connection_object<'js>(
     let _: Value<'js> = attach_dispose.call((conn.clone(), close_fn))?;
 
     Ok(conn)
+}
+
+fn build_error_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
+    let factory: Function<'js> = ctx.eval(vaeljs_builtins::error::INSTALLER_SOURCE)?;
+    factory.call(())
+}
+
+fn build_results_object<'js>(ctx: &Ctx<'js>, error: &Object<'js>) -> Result<Object<'js>> {
+    let factory: Function<'js> = ctx.eval(vaeljs_builtins::results::INSTALLER_SOURCE)?;
+    let cfg = Object::new(ctx.clone())?;
+    cfg.set("error", error.clone())?;
+    cfg.set(
+        "isNativePromise",
+        Function::new(ctx.clone(), |val: Value<'_>| -> bool {
+            val.as_promise().is_some()
+        })?,
+    )?;
+    factory.call((cfg,))
+}
+
+fn build_concurrency_object<'js>(
+    ctx: &Ctx<'js>,
+    error: &Object<'js>,
+    results: &Object<'js>,
+    timers: &Rc<RefCell<crate::timers::TimerQueue>>,
+) -> Result<Object<'js>> {
+    let factory: Function<'js> = ctx.eval(vaeljs_builtins::concurrency::INSTALLER_SOURCE)?;
+    let cfg = Object::new(ctx.clone())?;
+    cfg.set("error", error.clone())?;
+    cfg.set("results", results.clone())?;
+    cfg.set(
+        "isNativePromise",
+        Function::new(ctx.clone(), |val: Value<'_>| -> bool {
+            val.as_promise().is_some()
+        })?,
+    )?;
+
+    let sched_timers = Rc::clone(timers);
+    cfg.set(
+        "createTimer",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>,
+                  delay_ms: Opt<Value<'js>>,
+                  callback: Opt<Value<'js>>,
+                  unref: Opt<Value<'js>>|
+                  -> Result<f64> {
+                let delay_ms = delay_ms
+                    .0
+                    .and_then(|v| v.as_number().filter(|_| v.is_number()))
+                    .ok_or_else(|| Exception::throw_type(&ctx, "timer delay must be a number"))?;
+                let Some(callback) = callback.0.and_then(Value::into_function) else {
+                    return Err(Exception::throw_type(
+                        &ctx,
+                        "timer callback must be a function",
+                    ));
+                };
+                let unref = unref.0.and_then(|v| v.as_bool()).unwrap_or(false);
+                sched_timers
+                    .borrow_mut()
+                    .schedule(&ctx, delay_ms, callback, unref)
+            },
+        )?,
+    )?;
+
+    let cancel_timers = Rc::clone(timers);
+    cfg.set(
+        "cancelTimer",
+        Function::new(ctx.clone(), move |id: Opt<Value<'js>>| -> bool {
+            match id.0.and_then(|v| v.as_number().filter(|_| v.is_number())) {
+                Some(num) => cancel_timers.borrow_mut().cancel(num),
+                None => false,
+            }
+        })?,
+    )?;
+
+    factory.call((cfg,))
+}
+
+fn build_resilience_objects<'js>(
+    ctx: &Ctx<'js>,
+    error: &Object<'js>,
+    results: &Object<'js>,
+    concurrency: &Object<'js>,
+) -> Result<(Object<'js>, Object<'js>)> {
+    let factory: Function<'js> = ctx.eval(vaeljs_builtins::resilience::INSTALLER_SOURCE)?;
+    let cfg = Object::new(ctx.clone())?;
+    cfg.set("error", error.clone())?;
+    cfg.set("results", results.clone())?;
+    cfg.set("concurrency", concurrency.clone())?;
+    let origin = Instant::now();
+    cfg.set(
+        "nowMs",
+        Function::new(ctx.clone(), move || -> f64 {
+            origin.elapsed().as_secs_f64() * 1000.0
+        })?,
+    )?;
+    let bundle: Object<'js> = factory.call((cfg,))?;
+    Ok((
+        bundle.get(vaeljs_builtins::resilience::SPECIFIER)?,
+        bundle.get(vaeljs_builtins::resilience::HTTP_SPECIFIER)?,
+    ))
+}
+
+fn char_pred_num(value: &Opt<Value<'_>>, pred: fn(f64) -> bool) -> bool {
+    value
+        .0
+        .as_ref()
+        .and_then(Value::as_number)
+        .is_some_and(pred)
+}
+
+fn char_case_map<'js>(
+    ctx: &Ctx<'js>,
+    value: &Opt<Value<'js>>,
+    map: fn(f64) -> Option<u32>,
+) -> Result<u32> {
+    let Some(number) = value.0.as_ref().and_then(Value::as_number) else {
+        return Err(Exception::throw_type(
+            ctx,
+            vaeljs_builtins::chars::NON_NUMBER_MESSAGE,
+        ));
+    };
+    map(number)
+        .ok_or_else(|| Exception::throw_range(ctx, vaeljs_builtins::chars::NON_SCALAR_MESSAGE))
+}
+
+fn build_chars_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
+    use vaeljs_builtins::chars as logic;
+
+    type CharPred = (&'static str, fn(f64) -> bool);
+
+    let obj = Object::new(ctx.clone())?;
+    let preds: &[CharPred] = &[
+        ("isChar", logic::is_char),
+        ("isAscii", logic::is_ascii),
+        ("isLatin1", logic::is_latin1),
+        ("isControl", logic::is_control),
+        ("isDigit", logic::is_digit),
+        ("isLetter", logic::is_letter),
+        ("isLetterOrDigit", logic::is_letter_or_digit),
+        ("isLower", logic::is_lower),
+        ("isUpper", logic::is_upper),
+        ("isPunc", logic::is_punc),
+        ("isSpace", logic::is_space),
+        ("isSymbol", logic::is_symbol),
+    ];
+    for &(name, pred) in preds {
+        obj.set(
+            name,
+            Function::new(ctx.clone(), move |v: Opt<Value<'_>>| {
+                char_pred_num(&v, pred)
+            })?,
+        )?;
+    }
+    obj.set(
+        "toLower",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, v: Opt<Value<'js>>| {
+            char_case_map(&ctx, &v, logic::to_lower_number)
+        })?,
+    )?;
+    obj.set(
+        "toUpper",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, v: Opt<Value<'js>>| {
+            char_case_map(&ctx, &v, logic::to_upper_number)
+        })?,
+    )?;
+    Ok(obj)
+}
+
+fn build_slices_object<'js>(ctx: &Ctx<'js>, chars: &Object<'js>) -> Result<Object<'js>> {
+    let factory: Function<'js> = ctx.eval(vaeljs_builtins::slices::FACTORY_SOURCE)?;
+    let cfg = Object::new(ctx.clone())?;
+    let to_upper: Value<'js> = chars.get("toUpper")?;
+    let to_lower: Value<'js> = chars.get("toLower")?;
+    cfg.set("toUpper", to_upper)?;
+    cfg.set("toLower", to_lower)?;
+    factory.call((cfg,))
+}
+
+fn require_utf16_arg<'js>(
+    ctx: &Ctx<'js>,
+    val: &Opt<Value<'js>>,
+    message: &str,
+) -> Result<Vec<u16>> {
+    let Some(v) = val.0.as_ref() else {
+        return Err(Exception::throw_type(ctx, message));
+    };
+    let Some(js_str) = v.as_string() else {
+        return Err(Exception::throw_type(ctx, message));
+    };
+    Ok(js_str.to_string()?.encode_utf16().collect())
+}
+
+fn optional_utf16_arg<'js>(
+    ctx: &Ctx<'js>,
+    val: &Opt<Value<'js>>,
+    message: &str,
+) -> Result<Option<Vec<u16>>> {
+    let Some(v) = val.0.as_ref() else {
+        return Ok(None);
+    };
+    if v.is_undefined() {
+        return Ok(None);
+    }
+    require_utf16_arg(ctx, val, message).map(Some)
+}
+
+fn optional_from_index<'js>(ctx: &Ctx<'js>, val: &Opt<Value<'js>>) -> Result<Option<f64>> {
+    let Some(v) = val.0.as_ref() else {
+        return Ok(None);
+    };
+    if v.is_undefined() {
+        return Ok(None);
+    }
+    if !v.is_number() {
+        return Err(Exception::throw_type(
+            ctx,
+            vaeljs_builtins::strings::FROM_INDEX_NOT_NUMBER,
+        ));
+    }
+    v.as_number()
+        .map(Some)
+        .ok_or_else(|| Exception::throw_type(ctx, vaeljs_builtins::strings::FROM_INDEX_NOT_NUMBER))
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn utf16_index_to_js(index: Option<usize>) -> f64 {
+    index.map_or(-1.0, |i| i as f64)
+}
+
+fn build_strings_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
+    use vaeljs_builtins::strings as logic;
+
+    let obj = Object::new(ctx.clone())?;
+    obj.set(
+        "equalFold",
+        Function::new(
+            ctx.clone(),
+            |ctx: Ctx<'js>, a: Opt<Value<'js>>, b: Opt<Value<'js>>| -> Result<bool> {
+                let text = require_utf16_arg(&ctx, &a, logic::TEXT_MESSAGE)?;
+                let other = require_utf16_arg(&ctx, &b, logic::OTHER_MESSAGE)?;
+                Ok(logic::equal_fold(&text, &other))
+            },
+        )?,
+    )?;
+    obj.set(
+        "startsWithFold",
+        Function::new(
+            ctx.clone(),
+            |ctx: Ctx<'js>, a: Opt<Value<'js>>, b: Opt<Value<'js>>| -> Result<bool> {
+                let text = require_utf16_arg(&ctx, &a, logic::TEXT_MESSAGE)?;
+                let prefix = require_utf16_arg(&ctx, &b, logic::PREFIX_MESSAGE)?;
+                Ok(logic::starts_with_fold(&text, &prefix))
+            },
+        )?,
+    )?;
+    obj.set(
+        "endsWithFold",
+        Function::new(
+            ctx.clone(),
+            |ctx: Ctx<'js>, a: Opt<Value<'js>>, b: Opt<Value<'js>>| -> Result<bool> {
+                let text = require_utf16_arg(&ctx, &a, logic::TEXT_MESSAGE)?;
+                let suffix = require_utf16_arg(&ctx, &b, logic::SUFFIX_MESSAGE)?;
+                Ok(logic::ends_with_fold(&text, &suffix))
+            },
+        )?,
+    )?;
+    obj.set(
+        "indexOfFold",
+        Function::new(
+            ctx.clone(),
+            |ctx: Ctx<'js>,
+             a: Opt<Value<'js>>,
+             b: Opt<Value<'js>>,
+             from: Opt<Value<'js>>|
+             -> Result<f64> {
+                let text = require_utf16_arg(&ctx, &a, logic::TEXT_MESSAGE)?;
+                let search = require_utf16_arg(&ctx, &b, logic::SEARCH_MESSAGE)?;
+                let from_idx = optional_from_index(&ctx, &from)?;
+                logic::index_of_fold(&text, &search, from_idx)
+                    .map(utf16_index_to_js)
+                    .map_err(|e| Exception::throw_range(&ctx, e.message()))
+            },
+        )?,
+    )?;
+    obj.set(
+        "lastIndexOfFold",
+        Function::new(
+            ctx.clone(),
+            |ctx: Ctx<'js>,
+             a: Opt<Value<'js>>,
+             b: Opt<Value<'js>>,
+             from: Opt<Value<'js>>|
+             -> Result<f64> {
+                let text = require_utf16_arg(&ctx, &a, logic::TEXT_MESSAGE)?;
+                let search = require_utf16_arg(&ctx, &b, logic::SEARCH_MESSAGE)?;
+                let from_idx = optional_from_index(&ctx, &from)?;
+                logic::last_index_of_fold(&text, &search, from_idx)
+                    .map(utf16_index_to_js)
+                    .map_err(|e| Exception::throw_range(&ctx, e.message()))
+            },
+        )?,
+    )?;
+    for (name, trimmer) in [
+        (
+            "trim",
+            logic::trim as fn(&[u16], Option<&[u16]>) -> Vec<u16>,
+        ),
+        ("trimStart", logic::trim_start),
+        ("trimEnd", logic::trim_end),
+    ] {
+        obj.set(
+            name,
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      a: Opt<Value<'js>>,
+                      chars: Opt<Value<'js>>|
+                      -> Result<String> {
+                    let text = require_utf16_arg(&ctx, &a, logic::TEXT_MESSAGE)?;
+                    let chars = optional_utf16_arg(&ctx, &chars, logic::CHARS_MESSAGE)?;
+                    Ok(String::from_utf16_lossy(&trimmer(&text, chars.as_deref())))
+                },
+            )?,
+        )?;
+    }
+    Ok(obj)
 }

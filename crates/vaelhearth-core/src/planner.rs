@@ -1,21 +1,48 @@
 //! Task DAG and ordered job planning with context resolution, inheritance,
 //! hooks, and cycle detection.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
 use crate::diagnostics::{Diagnostic, DiagnosticCategory};
 use crate::model::{
-    DEFAULT_CONTEXT, JobDefinition, Project, StepDefinition, TaskAction, TaskDefinition,
+    DEFAULT_CONTEXT, JobDefinition, Project, StepDefinition, StrategyConfig, TaskAction,
+    TaskDefinition,
 };
+
+const fn default_true_planner() -> bool {
+    true
+}
 
 /// A resolved task node ready for inspection or execution.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PlannedTaskNode {
     pub key: String,
+    #[serde(default)]
+    pub base_key: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deps: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub matrix: BTreeMap<String, String>,
+    #[serde(default = "default_true_planner")]
+    pub fail_fast: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_parallel: Option<usize>,
     pub definition: TaskDefinition,
+}
+
+impl PlannedTaskNode {
+    /// Returns the defining task key (used for JS handler and hook lookups on matrix nodes).
+    #[must_use]
+    pub fn handler_key(&self) -> &str {
+        if self.base_key.is_empty() {
+            &self.key
+        } else {
+            &self.base_key
+        }
+    }
 }
 
 /// Ordered execution plan for a task and its transitive dependencies/hooks.
@@ -35,12 +62,30 @@ pub struct PlannedJobStep {
     pub step: StepDefinition,
 }
 
+/// One matrix-expanded job instance in the execution DAG.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PlannedJobInstance {
+    pub instance_id: String,
+    pub job_key: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deps: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub matrix: BTreeMap<String, String>,
+    #[serde(default = "default_true_planner")]
+    pub fail_fast: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_parallel: Option<usize>,
+    pub steps: Vec<PlannedJobStep>,
+}
+
 /// Ordered execution plan for a job (after resolving `job.needs` in `jobs:`).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PlannedJob {
     pub target: String,
     pub context: String,
     pub jobs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub instances: Vec<PlannedJobInstance>,
     pub steps: Vec<PlannedJobStep>,
 }
 
@@ -152,57 +197,9 @@ pub fn resolve_task_definition(project: &Project, key: &str) -> Result<TaskDefin
         if idx == 0 {
             merged = part.clone();
             merged.extends = None;
-            continue;
+        } else {
+            merge_task_layer(&mut merged, part);
         }
-        if part.id.is_some() {
-            merged.id.clone_from(&part.id);
-        }
-        if part.name.is_some() {
-            merged.name.clone_from(&part.name);
-        }
-        if part.description.is_some() {
-            merged.description.clone_from(&part.description);
-        }
-        if part.help.is_some() {
-            merged.help.clone_from(&part.help);
-        }
-        if part.if_condition.is_some() {
-            merged.if_condition.clone_from(&part.if_condition);
-        }
-        if part.force.is_some() {
-            merged.force.clone_from(&part.force);
-        }
-        if part.timeout.is_some() {
-            merged.timeout = part.timeout;
-        }
-        if part.allow_failure {
-            merged.allow_failure = true;
-        }
-        if part.schedule.is_some() {
-            merged.schedule.clone_from(&part.schedule);
-        }
-        merged.needs.extend(part.needs.iter().cloned());
-        merged
-            .hooks
-            .before
-            .extend(part.hooks.before.iter().cloned());
-        merged.hooks.after.extend(part.hooks.after.iter().cloned());
-        merged
-            .capabilities
-            .extend(part.capabilities.iter().cloned());
-        for param in &part.parameters {
-            if let Some(existing) = merged.parameters.iter_mut().find(|p| p.name == param.name) {
-                *existing = param.clone();
-            } else {
-                merged.parameters.push(param.clone());
-            }
-        }
-        for (k, v) in &part.outputs {
-            merged.outputs.insert(k.clone(), v.clone());
-        }
-        merged.action = merge_actions(merged.action.take(), part.action.clone());
-        merged.template = part.template;
-        merged.source = part.source.clone();
     }
 
     if !merged.template && merged.action.is_none() {
@@ -214,7 +211,86 @@ pub fn resolve_task_definition(project: &Project, key: &str) -> Result<TaskDefin
         .at(merged.source));
     }
 
+    if let Some(action) = &mut merged.action
+        && action.uses.is_none()
+    {
+        action.uses = Some("exec".to_owned());
+    }
+
     Ok(merged)
+}
+
+fn merge_task_layer(merged: &mut TaskDefinition, part: &TaskDefinition) {
+    if part.id.is_some() {
+        merged.id.clone_from(&part.id);
+    }
+    if part.name.is_some() {
+        merged.name.clone_from(&part.name);
+    }
+    if part.description.is_some() {
+        merged.description.clone_from(&part.description);
+    }
+    if part.help.is_some() {
+        merged.help.clone_from(&part.help);
+    }
+    if part.if_condition.is_some() {
+        merged.if_condition.clone_from(&part.if_condition);
+        merged.js_if_hook = None;
+    }
+    if part.js_if_hook.is_some() {
+        merged.js_if_hook.clone_from(&part.js_if_hook);
+        merged.if_condition = None;
+    }
+    if part.force.is_some() {
+        merged.force.clone_from(&part.force);
+        merged.js_force_hook = None;
+    }
+    if part.js_force_hook.is_some() {
+        merged.js_force_hook.clone_from(&part.js_force_hook);
+        merged.force = None;
+    }
+    if part.timeout.is_some() {
+        merged.timeout = part.timeout;
+        merged.js_timeout_hook = None;
+    }
+    if part.js_timeout_hook.is_some() {
+        merged.js_timeout_hook.clone_from(&part.js_timeout_hook);
+        merged.timeout = None;
+    }
+    if part.strategy.is_some() {
+        merged.strategy.clone_from(&part.strategy);
+    }
+    if part.allow_failure {
+        merged.allow_failure = true;
+    }
+    if part.stateful {
+        merged.stateful = true;
+    }
+    if part.schedule.is_some() {
+        merged.schedule.clone_from(&part.schedule);
+    }
+    merged.needs.extend(part.needs.iter().cloned());
+    merged
+        .hooks
+        .before
+        .extend(part.hooks.before.iter().cloned());
+    merged.hooks.after.extend(part.hooks.after.iter().cloned());
+    merged
+        .capabilities
+        .extend(part.capabilities.iter().cloned());
+    for param in &part.parameters {
+        if let Some(existing) = merged.parameters.iter_mut().find(|p| p.name == param.name) {
+            *existing = param.clone();
+        } else {
+            merged.parameters.push(param.clone());
+        }
+    }
+    for (k, v) in &part.outputs {
+        merged.outputs.insert(k.clone(), v.clone());
+    }
+    merged.action = merge_actions(merged.action.take(), part.action.clone());
+    merged.template = part.template;
+    merged.source = part.source.clone();
 }
 
 fn merge_actions(base: Option<TaskAction>, child: Option<TaskAction>) -> Option<TaskAction> {
@@ -276,17 +352,75 @@ pub fn plan_task(
     let mut order = Vec::new();
     let mut state: HashMap<String, VisitState> = HashMap::new();
     let mut stack = Vec::new();
+    let mut expanded_keys: HashMap<String, Vec<String>> = HashMap::new();
     visit_task(
         project,
         &target_key,
         context,
         &mut state,
         &mut stack,
+        &mut expanded_keys,
         &mut order,
     )?;
 
     Ok(PlannedTask {
         target: target_key,
+        context: context.to_owned(),
+        order,
+    })
+}
+
+/// Plans all non-template `state: true` tasks active in `context`, ordered by their
+/// dependencies, hooks, and matrix expansions without duplicating nodes.
+///
+/// # Errors
+///
+/// Returns diagnostics on broken inheritance, missing dependencies, or cycles.
+pub fn plan_stateful_tasks(project: &Project, context: &str) -> Result<PlannedTask, Diagnostic> {
+    let mut base_names = Vec::new();
+    for key in project.tasks.keys() {
+        let base = if let Some((prefix, scoped_ctx)) = key.rsplit_once(':')
+            && !scoped_ctx.is_empty()
+        {
+            if scoped_ctx != context {
+                continue;
+            }
+            prefix
+        } else {
+            key.as_str()
+        };
+        if !base_names.iter().any(|b: &String| b == base) {
+            base_names.push(base.to_owned());
+        }
+    }
+
+    let mut order = Vec::new();
+    let mut state: HashMap<String, VisitState> = HashMap::new();
+    let mut stack = Vec::new();
+    let mut expanded_keys: HashMap<String, Vec<String>> = HashMap::new();
+
+    for base in &base_names {
+        let Ok(resolved_key) = resolve_context_key(&project.tasks, base, context, project, "task")
+        else {
+            continue;
+        };
+        let resolved_key = resolved_key.to_owned();
+        let def = resolve_task_definition(project, &resolved_key)?;
+        if !def.template && def.stateful {
+            visit_task(
+                project,
+                &resolved_key,
+                context,
+                &mut state,
+                &mut stack,
+                &mut expanded_keys,
+                &mut order,
+            )?;
+        }
+    }
+
+    Ok(PlannedTask {
+        target: "state".to_owned(),
         context: context.to_owned(),
         order,
     })
@@ -298,12 +432,93 @@ enum VisitState {
     Done,
 }
 
+fn expand_matrix(strategy: Option<&StrategyConfig>) -> Vec<BTreeMap<String, String>> {
+    let Some(strategy) = strategy else {
+        return vec![BTreeMap::new()];
+    };
+    if strategy.matrix.is_empty() {
+        return vec![BTreeMap::new()];
+    }
+    let mut combos = vec![BTreeMap::new()];
+    for (axis, values) in &strategy.matrix {
+        if values.is_empty() {
+            return Vec::new();
+        }
+        let mut next = Vec::with_capacity(combos.len() * values.len());
+        for existing in &combos {
+            for val in values {
+                let mut updated = existing.clone();
+                updated.insert(axis.clone(), val.clone());
+                next.push(updated);
+            }
+        }
+        combos = next;
+    }
+    combos
+}
+
+fn format_matrix_instance_id(base: &str, matrix: &BTreeMap<String, String>) -> String {
+    if matrix.is_empty() {
+        return base.to_owned();
+    }
+    let parts: Vec<String> = matrix.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    format!("{base}[{}]", parts.join(","))
+}
+
+fn push_unique_dep(deps: &mut Vec<String>, item: String) {
+    if !deps.contains(&item) {
+        deps.push(item);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn visit_task_edge_list(
+    project: &Project,
+    parent_key: &str,
+    context: &str,
+    refs: &[String],
+    relation: &str,
+    state: &mut HashMap<String, VisitState>,
+    stack: &mut Vec<String>,
+    expanded_keys: &mut HashMap<String, Vec<String>>,
+    order: &mut Vec<PlannedTaskNode>,
+    collect_into: &mut Vec<String>,
+) -> Result<(), Diagnostic> {
+    for target in refs {
+        let resolved = resolve_context_key(&project.tasks, target, context, project, "task")
+            .map_err(|_| {
+                Diagnostic::new(
+                    DiagnosticCategory::Validation,
+                    "VH306",
+                    format!("task {parent_key:?} {relation} {target:?}"),
+                )
+            })?
+            .to_owned();
+        visit_task(
+            project,
+            &resolved,
+            context,
+            state,
+            stack,
+            expanded_keys,
+            order,
+        )?;
+        if let Some(instances) = expanded_keys.get(&resolved) {
+            for inst in instances {
+                push_unique_dep(collect_into, inst.clone());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn visit_task(
     project: &Project,
     key: &str,
     context: &str,
     state: &mut HashMap<String, VisitState>,
     stack: &mut Vec<String>,
+    expanded_keys: &mut HashMap<String, Vec<String>>,
     order: &mut Vec<PlannedTaskNode>,
 ) -> Result<(), Diagnostic> {
     match state.get(key) {
@@ -325,48 +540,79 @@ fn visit_task(
     stack.push(key.to_owned());
 
     let def = resolve_task_definition(project, key)?;
-    for dep in &def.needs {
-        let dep_key = resolve_context_key(&project.tasks, dep, context, project, "task")
-            .map_err(|_| {
-                Diagnostic::new(
-                    DiagnosticCategory::Validation,
-                    "VH306",
-                    format!("task {key:?} depends on missing task {dep:?}"),
-                )
-            })?
-            .to_owned();
-        visit_task(project, &dep_key, context, state, stack, order)?;
+    let mut prereqs = Vec::new();
+    visit_task_edge_list(
+        project,
+        key,
+        context,
+        &def.needs,
+        "depends on missing task",
+        state,
+        stack,
+        expanded_keys,
+        order,
+        &mut prereqs,
+    )?;
+    visit_task_edge_list(
+        project,
+        key,
+        context,
+        &def.hooks.before,
+        "before hook references missing task",
+        state,
+        stack,
+        expanded_keys,
+        order,
+        &mut prereqs,
+    )?;
+
+    let combos = expand_matrix(def.strategy.as_ref());
+    let fail_fast = def.strategy.as_ref().is_none_or(|s| s.fail_fast);
+    let max_parallel = def.strategy.as_ref().and_then(|s| s.max_parallel);
+    let mut self_keys = Vec::with_capacity(combos.len());
+    for combo in combos {
+        let node_key = format_matrix_instance_id(key, &combo);
+        self_keys.push(node_key.clone());
+        order.push(PlannedTaskNode {
+            key: node_key,
+            base_key: key.to_owned(),
+            deps: prereqs.clone(),
+            matrix: combo,
+            fail_fast,
+            max_parallel,
+            definition: def.clone(),
+        });
     }
+    expanded_keys.insert(key.to_owned(), self_keys.clone());
 
-    for hook in &def.hooks.before {
-        let hook_key = resolve_context_key(&project.tasks, hook, context, project, "task")
-            .map_err(|_| {
-                Diagnostic::new(
-                    DiagnosticCategory::Validation,
-                    "VH306",
-                    format!("task {key:?} before hook references missing task {hook:?}"),
-                )
-            })?
-            .to_owned();
-        visit_task(project, &hook_key, context, state, stack, order)?;
-    }
-
-    order.push(PlannedTaskNode {
-        key: key.to_owned(),
-        definition: def.clone(),
-    });
-
-    for hook in &def.hooks.after {
-        let hook_key = resolve_context_key(&project.tasks, hook, context, project, "task")
-            .map_err(|_| {
-                Diagnostic::new(
-                    DiagnosticCategory::Validation,
-                    "VH306",
-                    format!("task {key:?} after hook references missing task {hook:?}"),
-                )
-            })?
-            .to_owned();
-        visit_task(project, &hook_key, context, state, stack, order)?;
+    let mut after_nodes = Vec::new();
+    visit_task_edge_list(
+        project,
+        key,
+        context,
+        &def.hooks.after,
+        "after hook references missing task",
+        state,
+        stack,
+        expanded_keys,
+        order,
+        &mut after_nodes,
+    )?;
+    if !after_nodes.is_empty() {
+        let after_set: HashSet<&str> = after_nodes.iter().map(String::as_str).collect();
+        for node in order.iter_mut() {
+            if after_set.contains(node.key.as_str()) {
+                for self_key in &self_keys {
+                    push_unique_dep(&mut node.deps, self_key.clone());
+                }
+            }
+        }
+        // Dependents waiting on `key` must also wait for its `after` hooks to finish.
+        if let Some(entry) = expanded_keys.get_mut(key) {
+            for after_key in after_nodes {
+                push_unique_dep(entry, after_key);
+            }
+        }
     }
 
     stack.pop();
@@ -400,8 +646,12 @@ pub fn plan_job(
     )?;
 
     let mut steps = Vec::new();
+    let mut instances = Vec::new();
+    let mut expanded_job_ids: HashMap<String, Vec<String>> = HashMap::new();
+
     for job_key in &job_order {
         let job: &JobDefinition = &project.jobs[job_key];
+        let mut job_steps = Vec::with_capacity(job.steps.len());
         for (idx, step) in job.steps.iter().enumerate() {
             if let Some(task_ref) = &step.task {
                 // Validate task reference exists in tasks: (never jobs:).
@@ -431,19 +681,55 @@ pub fn plan_job(
                 .id
                 .clone()
                 .unwrap_or_else(|| format!("{job_key}:step:{}", idx + 1));
-            steps.push(PlannedJobStep {
+            let mut planned_step = step.clone();
+            if planned_step.task.is_none() && planned_step.uses.is_none() {
+                planned_step.uses = Some("exec".to_owned());
+            }
+            let planned = PlannedJobStep {
                 job_key: job_key.clone(),
                 step_index: idx,
                 step_id,
-                step: step.clone(),
+                step: planned_step,
+            };
+            steps.push(planned.clone());
+            job_steps.push(planned);
+        }
+
+        let mut deps = Vec::new();
+        for dep in &job.needs {
+            let dep_key = resolve_context_key(&project.jobs, dep, context, project, "job")?;
+            if let Some(dep_instances) = expanded_job_ids.get(dep_key) {
+                for id in dep_instances {
+                    push_unique_dep(&mut deps, id.clone());
+                }
+            }
+        }
+
+        let combos = expand_matrix(job.strategy.as_ref());
+        let fail_fast = job.strategy.as_ref().is_none_or(|s| s.fail_fast);
+        let max_parallel = job.strategy.as_ref().and_then(|s| s.max_parallel);
+        let mut emitted_ids = Vec::with_capacity(combos.len());
+        for combo in combos {
+            let instance_id = format_matrix_instance_id(job_key, &combo);
+            emitted_ids.push(instance_id.clone());
+            instances.push(PlannedJobInstance {
+                instance_id,
+                job_key: job_key.clone(),
+                deps: deps.clone(),
+                matrix: combo,
+                fail_fast,
+                max_parallel,
+                steps: job_steps.clone(),
             });
         }
+        expanded_job_ids.insert(job_key.clone(), emitted_ids);
     }
 
     Ok(PlannedJob {
         target: target_key,
         context: context.to_owned(),
         jobs: job_order,
+        instances,
         steps,
     })
 }
@@ -568,6 +854,16 @@ mod tests {
         let keys: Vec<&str> = plan.order.iter().map(|n| n.key.as_str()).collect();
         assert_eq!(keys, vec!["prep", "pre", "build", "post"]);
         assert_eq!(
+            plan.order[0]
+                .definition
+                .action
+                .as_ref()
+                .unwrap()
+                .uses
+                .as_deref(),
+            Some("exec")
+        );
+        assert_eq!(
             plan.order[2]
                 .definition
                 .action
@@ -632,5 +928,122 @@ mod tests {
         );
         let err = plan_job(&project, "deploy", DEFAULT_CONTEXT).unwrap_err();
         assert_eq!(err.code, "VH310");
+    }
+
+    #[test]
+    fn expands_matrix_and_tracks_diamond_job_deps() {
+        let mut project = Project {
+            format_version: 1,
+            ..Project::default()
+        };
+        let mut matrix = IndexMap::new();
+        matrix.insert("os".into(), vec!["linux".into(), "macos".into()]);
+        matrix.insert("arch".into(), vec!["x64".into(), "arm64".into()]);
+        project.jobs.insert(
+            "build".into(),
+            JobDefinition {
+                strategy: Some(StrategyConfig {
+                    matrix,
+                    fail_fast: false,
+                    max_parallel: Some(2),
+                }),
+                steps: vec![StepDefinition {
+                    run: Some("echo ${{ matrix.os }}".into()),
+                    ..StepDefinition::default()
+                }],
+                ..JobDefinition::default()
+            },
+        );
+        project.jobs.insert(
+            "lint".into(),
+            JobDefinition {
+                steps: vec![StepDefinition {
+                    run: Some("echo lint".into()),
+                    ..StepDefinition::default()
+                }],
+                ..JobDefinition::default()
+            },
+        );
+        project.jobs.insert(
+            "package".into(),
+            JobDefinition {
+                needs: vec!["build".into(), "lint".into()],
+                steps: vec![StepDefinition {
+                    run: Some("echo pkg".into()),
+                    ..StepDefinition::default()
+                }],
+                ..JobDefinition::default()
+            },
+        );
+
+        let plan = plan_job(&project, "package", DEFAULT_CONTEXT).unwrap();
+        assert_eq!(plan.instances.len(), 6);
+        let build_instances: Vec<&str> = plan
+            .instances
+            .iter()
+            .filter(|i| i.job_key == "build")
+            .map(|i| i.instance_id.as_str())
+            .collect();
+        assert_eq!(
+            build_instances,
+            vec![
+                "build[arch=x64,os=linux]",
+                "build[arch=arm64,os=linux]",
+                "build[arch=x64,os=macos]",
+                "build[arch=arm64,os=macos]",
+            ]
+        );
+        let pkg = plan
+            .instances
+            .iter()
+            .find(|i| i.job_key == "package")
+            .unwrap();
+        assert_eq!(pkg.deps.len(), 5);
+        assert!(pkg.deps.contains(&"lint".to_owned()));
+        assert!(pkg.deps.contains(&"build[arch=x64,os=linux]".to_owned()));
+    }
+
+    #[test]
+    fn plans_only_stateful_tasks_and_dependencies() {
+        let mut project = Project {
+            format_version: 1,
+            ..Project::default()
+        };
+        project.tasks.insert(
+            "ordinary".into(),
+            TaskDefinition {
+                action: Some(TaskAction {
+                    run: Some("echo ordinary".into()),
+                    ..TaskAction::default()
+                }),
+                ..TaskDefinition::default()
+            },
+        );
+        project.tasks.insert(
+            "prereq".into(),
+            TaskDefinition {
+                action: Some(TaskAction {
+                    run: Some("echo prereq".into()),
+                    ..TaskAction::default()
+                }),
+                ..TaskDefinition::default()
+            },
+        );
+        project.tasks.insert(
+            "ensure_tool".into(),
+            TaskDefinition {
+                stateful: true,
+                needs: vec!["prereq".into()],
+                action: Some(TaskAction {
+                    run: Some("echo ensure".into()),
+                    ..TaskAction::default()
+                }),
+                ..TaskDefinition::default()
+            },
+        );
+
+        let plan = plan_stateful_tasks(&project, DEFAULT_CONTEXT).unwrap();
+        let keys: Vec<&str> = plan.order.iter().map(|n| n.key.as_str()).collect();
+        assert_eq!(keys, vec!["prereq", "ensure_tool"]);
     }
 }

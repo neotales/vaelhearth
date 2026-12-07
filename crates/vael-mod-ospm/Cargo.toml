@@ -1,0 +1,19 @@
+[package]
+name = "vael-mod-ospm"
+description = "Reusable QuickJS host module (`vael:tools`) and ToolHostBridge trait wrapping rs-ospm workflows for Vaelhearth and Vaelflow"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+rquickjs.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+vaelhearth-core.workspace = true
+vaelhearth-policy.workspace = true

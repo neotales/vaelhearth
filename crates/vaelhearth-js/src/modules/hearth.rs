@@ -1,13 +1,12 @@
-//! `vael:hearth` host module: `defineEnv`, `env`, `context`, `projectRoot`, `registerSecret`.
+//! `vael:hearth` host module: `defineConfig` (alias `defineEnv`), `env`, `context`, `projectRoot`, `registerSecret`.
 
 use std::rc::Rc;
 
 use indexmap::IndexMap;
-use rquickjs::{Ctx, Function, Object, Persistent, Result, Value};
+use rquickjs::{Ctx, Function, Object, Result, Value};
 use vaelhearth_core::{
-    DotenvImport, EntryFilter, EnvironmentEntry, FORMAT_VERSION, InventoryHost, JobDefinition,
-    PathOperation, Project, RemoteModuleSpec, ScheduleSpec, SourceSpan, StepDefinition, TaskAction,
-    TaskDefinition, TaskHooks, ToolDeclaration, ToolScope, VaultDeclaration, WorkspaceConfig,
+    DotenvImport, EntryFilter, EnvironmentEntry, FORMAT_VERSION, InventoryHost, PathOperation,
+    Project, RemoteModuleSpec, SourceSpan, VaultDeclaration, WorkspaceConfig,
 };
 
 use crate::host::{HostContext, HostModule, throw_js_error};
@@ -21,6 +20,7 @@ impl HostModule for HearthModule {
 
     fn exports(&self) -> &[&str] {
         &[
+            "defineConfig",
             "defineEnv",
             "env",
             "context",
@@ -32,18 +32,17 @@ impl HostModule for HearthModule {
     fn build_object<'js>(&self, ctx: &Ctx<'js>, host: &Rc<HostContext>) -> Result<Object<'js>> {
         let obj = Object::new(ctx.clone())?;
 
-        // defineEnv(config)
+        // defineConfig(config) + deprecated alias defineEnv(config)
         let host_def = Rc::clone(host);
-        obj.set(
-            "defineEnv",
-            Function::new(
-                ctx.clone(),
-                move |ctx: Ctx<'js>, config: Object<'js>| -> Result<Object<'js>> {
-                    ingest_project_object(&ctx, &host_def, &config)?;
-                    Ok(config)
-                },
-            )?,
+        let define_fn = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, config: Object<'js>| -> Result<Object<'js>> {
+                ingest_project_object(&ctx, &host_def, &config)?;
+                Ok(config)
+            },
         )?;
+        obj.set("defineConfig", define_fn.clone())?;
+        obj.set("defineEnv", define_fn)?;
 
         // env helper object
         let env_obj = Object::new(ctx.clone())?;
@@ -138,7 +137,13 @@ pub(crate) fn ingest_project_object<'js>(
     if let Ok(Some(tasks_obj)) = config.get::<_, Option<Object<'js>>>("tasks") {
         for prop in tasks_obj.props::<String, Object<'js>>() {
             let (name, task_obj) = prop?;
-            let task_def = parse_task_object(ctx, host, &name, &task_obj)?;
+            let task_def = vael_mod_tasks::parse_task_object(
+                ctx,
+                &host.registered_task_handlers,
+                &host.registered_hook_handlers,
+                &name,
+                &task_obj,
+            )?;
             project.tasks.insert(name, task_def);
         }
     }
@@ -146,7 +151,13 @@ pub(crate) fn ingest_project_object<'js>(
     if let Ok(Some(jobs_obj)) = config.get::<_, Option<Object<'js>>>("jobs") {
         for prop in jobs_obj.props::<String, Object<'js>>() {
             let (name, job_obj) = prop?;
-            let job_def = parse_job_object(ctx, host, &name, &job_obj)?;
+            let job_def = vael_mod_tasks::parse_job_object(
+                ctx,
+                &host.registered_step_handlers,
+                &host.registered_hook_handlers,
+                &name,
+                &job_obj,
+            )?;
             project.jobs.insert(name, job_def);
         }
     }
@@ -267,26 +278,15 @@ fn ingest_tools_and_vaults<'js>(
     project: &mut Project,
 ) -> Result<()> {
     if let Ok(Some(tools_arr)) = config.get::<_, Option<rquickjs::Array<'js>>>("tools") {
-        for item in tools_arr.iter::<Object<'js>>() {
+        for item in tools_arr.iter::<Value<'js>>() {
             let item = item?;
-            let id: String = item
-                .get("id")
-                .map_err(|_| throw_js_error(ctx, "VH_TS_CONFIG", "tool entry requires `id`"))?;
-            let scope_str: Option<String> = item.get("scope").unwrap_or(None);
-            let scope = match scope_str.as_deref() {
-                Some("global") => ToolScope::Global,
-                _ => ToolScope::Project,
-            };
-            project.tools.push(ToolDeclaration {
-                id,
-                version: item.get("version").unwrap_or(None),
-                provider: item.get("provider").unwrap_or(None),
-                url: item.get("url").unwrap_or(None),
-                sha256: item.get("sha256").unwrap_or(None),
-                binaries: item.get("binaries").unwrap_or_default(),
-                scope,
-                source: SourceSpan::new("vaelenv.ts", 1, 1),
-            });
+            project
+                .tools
+                .push(vael_mod_ospm::parse_tool_declaration_value(
+                    ctx,
+                    &item,
+                    "vaelenv.ts",
+                )?);
         }
     }
 
@@ -318,125 +318,6 @@ fn ingest_tools_and_vaults<'js>(
         }
     }
     Ok(())
-}
-
-pub(crate) fn parse_task_object<'js>(
-    ctx: &Ctx<'js>,
-    host: &HostContext,
-    name: &str,
-    task_obj: &Object<'js>,
-) -> Result<TaskDefinition> {
-    let uses = task_obj
-        .get::<_, Option<String>>("use")
-        .unwrap_or(None)
-        .or_else(|| task_obj.get::<_, Option<String>>("uses").unwrap_or(None));
-    let run_val: Option<Value<'js>> = task_obj.get("run").unwrap_or(None);
-
-    let mut js_handler = false;
-    let mut run_str = None;
-    if let Some(val) = run_val {
-        if let Some(func) = val.as_function() {
-            js_handler = true;
-            let saved = Persistent::save(ctx, func.clone());
-            host.registered_task_handlers
-                .borrow_mut()
-                .insert(name.to_owned(), saved);
-        } else if let Some(s) = val.as_string() {
-            run_str = Some(s.to_string()?);
-        }
-    }
-
-    let mut env = IndexMap::new();
-    if let Ok(Some(env_obj)) = task_obj.get::<_, Option<Object<'js>>>("env") {
-        for (k, v) in env_obj.props::<String, String>().flatten() {
-            env.insert(k, v);
-        }
-    }
-
-    let action = if uses.is_some() || run_str.is_some() || js_handler || !env.is_empty() {
-        Some(TaskAction {
-            uses: if js_handler {
-                Some("vaeljs".to_owned())
-            } else {
-                uses
-            },
-            run: run_str,
-            args: task_obj.get("args").unwrap_or_default(),
-            cwd: task_obj.get("cwd").unwrap_or(None),
-            env,
-            dotenv: Vec::new(),
-            with: IndexMap::new(),
-            js_handler,
-        })
-    } else {
-        None
-    };
-
-    let before: Vec<String> = task_obj.get("before").unwrap_or_default();
-    let after: Vec<String> = task_obj.get("after").unwrap_or_default();
-
-    Ok(TaskDefinition {
-        id: task_obj.get("id").unwrap_or(None),
-        name: task_obj.get("name").unwrap_or(None),
-        description: task_obj.get("description").unwrap_or(None),
-        help: task_obj.get("help").unwrap_or(None),
-        action,
-        needs: task_obj.get("needs").unwrap_or_default(),
-        hooks: TaskHooks { before, after },
-        extends: task_obj.get("extends").unwrap_or(None),
-        template: task_obj.get("template").unwrap_or(false),
-        parameters: Vec::new(),
-        outputs: IndexMap::new(),
-        if_condition: task_obj.get("if").unwrap_or(None),
-        force: task_obj.get("force").unwrap_or(None),
-        timeout: task_obj.get::<_, Option<u64>>("timeout").unwrap_or(None),
-        allow_failure: task_obj
-            .get::<_, Option<bool>>("allowFailure")
-            .unwrap_or(None)
-            .or_else(|| {
-                task_obj
-                    .get::<_, Option<bool>>("allow_failure")
-                    .unwrap_or(None)
-            })
-            .unwrap_or(false),
-        schedule: parse_js_schedule(task_obj),
-        capabilities: task_obj.get("capabilities").unwrap_or_default(),
-        source: SourceSpan::new("vaelenv.ts", 1, 1),
-    })
-}
-
-fn parse_js_schedule<'js>(obj: &Object<'js>) -> Option<ScheduleSpec> {
-    let val: Value<'js> = obj
-        .get::<_, Option<Value<'js>>>("schedule")
-        .unwrap_or(None)
-        .or_else(|| obj.get::<_, Option<Value<'js>>>("cron").unwrap_or(None))?;
-    if let Some(s) = val.as_string() {
-        let cron = s.to_string().ok()?;
-        return Some(ScheduleSpec {
-            cron,
-            timezone: None,
-            enabled: true,
-            args: Vec::new(),
-            env: IndexMap::new(),
-            source: SourceSpan::new("vaelenv.ts", 1, 1),
-        });
-    }
-    let detail = val.as_object()?;
-    let cron: String = detail.get("cron").ok()?;
-    let mut env = IndexMap::new();
-    if let Ok(Some(env_obj)) = detail.get::<_, Option<Object<'js>>>("env") {
-        for (k, v) in env_obj.props::<String, String>().flatten() {
-            env.insert(k, v);
-        }
-    }
-    Some(ScheduleSpec {
-        cron,
-        timezone: detail.get("timezone").unwrap_or(None),
-        enabled: detail.get("enabled").unwrap_or(true),
-        args: detail.get("args").unwrap_or_default(),
-        env,
-        source: SourceSpan::new("vaelenv.ts", 1, 1),
-    })
 }
 
 fn ingest_inventory_and_remotes<'js>(
@@ -519,101 +400,4 @@ fn ingest_inventory_and_remotes<'js>(
         }
     }
     Ok(())
-}
-
-pub(crate) fn parse_job_object<'js>(
-    ctx: &Ctx<'js>,
-    host: &HostContext,
-    job_name: &str,
-    job_obj: &Object<'js>,
-) -> Result<JobDefinition> {
-    let mut steps = Vec::new();
-    if let Ok(Some(arr)) = job_obj.get::<_, Option<rquickjs::Array<'js>>>("steps") {
-        for (idx, item) in arr.iter::<Value<'js>>().enumerate() {
-            let item = item?;
-            if let Some(task_name) = item.as_string() {
-                steps.push(StepDefinition {
-                    task: Some(task_name.to_string()?),
-                    ..StepDefinition::default()
-                });
-            } else if let Some(s_obj) = item.as_object() {
-                let step_id: Option<String> = s_obj.get("id").unwrap_or(None);
-                let uses = s_obj
-                    .get::<_, Option<String>>("use")
-                    .unwrap_or(None)
-                    .or_else(|| s_obj.get::<_, Option<String>>("uses").unwrap_or(None));
-                let run_val: Option<Value<'js>> = s_obj.get("run").unwrap_or(None);
-                let mut js_handler = false;
-                let mut run_str = None;
-                if let Some(val) = run_val {
-                    if let Some(func) = val.as_function() {
-                        js_handler = true;
-                        let step_key = step_id
-                            .clone()
-                            .unwrap_or_else(|| format!("{job_name}:step:{}", idx + 1));
-                        let saved = Persistent::save(ctx, func.clone());
-                        host.registered_step_handlers
-                            .borrow_mut()
-                            .insert(step_key, saved);
-                    } else if let Some(s) = val.as_string() {
-                        run_str = Some(s.to_string()?);
-                    }
-                }
-                let mut env = IndexMap::new();
-                if let Ok(Some(env_obj)) = s_obj.get::<_, Option<Object<'js>>>("env") {
-                    for (k, v) in env_obj.props::<String, String>().flatten() {
-                        env.insert(k, v);
-                    }
-                }
-                steps.push(StepDefinition {
-                    id: step_id,
-                    name: s_obj.get("name").unwrap_or(None),
-                    task: s_obj.get("task").unwrap_or(None),
-                    run: run_str,
-                    uses: if js_handler {
-                        Some("vaeljs".to_owned())
-                    } else {
-                        uses
-                    },
-                    env,
-                    cwd: s_obj.get("cwd").unwrap_or(None),
-                    if_condition: s_obj.get("if").unwrap_or(None),
-                    force: s_obj.get("force").unwrap_or(None),
-                    timeout: s_obj.get::<_, Option<u64>>("timeout").unwrap_or(None),
-                    allow_failure: s_obj
-                        .get::<_, Option<bool>>("allowFailure")
-                        .unwrap_or(None)
-                        .or_else(|| {
-                            s_obj
-                                .get::<_, Option<bool>>("allow_failure")
-                                .unwrap_or(None)
-                        })
-                        .unwrap_or(false),
-                    js_handler,
-                });
-            }
-        }
-    }
-
-    let mut env = IndexMap::new();
-    if let Ok(Some(env_obj)) = job_obj.get::<_, Option<Object<'js>>>("env") {
-        for (k, v) in env_obj.props::<String, String>().flatten() {
-            env.insert(k, v);
-        }
-    }
-
-    Ok(JobDefinition {
-        id: job_obj.get("id").unwrap_or(None),
-        name: job_obj.get("name").unwrap_or(None),
-        description: job_obj.get("description").unwrap_or(None),
-        help: job_obj.get("help").unwrap_or(None),
-        needs: job_obj.get("needs").unwrap_or_default(),
-        steps,
-        env,
-        dotenv: Vec::new(),
-        if_condition: job_obj.get("if").unwrap_or(None),
-        cwd: job_obj.get("cwd").unwrap_or(None),
-        schedule: parse_js_schedule(job_obj),
-        source: SourceSpan::new("vaelenv.ts", 1, 1),
-    })
 }

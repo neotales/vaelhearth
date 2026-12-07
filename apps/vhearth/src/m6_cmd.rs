@@ -12,10 +12,10 @@ use vaelhearth_core::{
 };
 use vaelhearth_policy::{SecretRedactor, TrustStore};
 use vaelhearth_runtime::{
-    ExecutionOptions, LoadedProject, TaskCancellation, execute_job_plan, execute_task_plan,
-    load_project,
+    ExecutionOptions, JsModulePolicyOverrides, LoadedProject, ProjectStateStore, TaskCancellation,
+    execute_job_plan, execute_task_plan, load_project_with_policy, resolve_js_module_policy,
 };
-use vaelhearth_tools::{ToolBridgeImpl, ToolManager};
+use vaelhearth_tools::{OspmRegistry, ToolBridgeImpl, ToolManager};
 use vaelhearth_vaults::{VaultBridgeImpl, VaultManager};
 
 use crate::OutputFormat;
@@ -60,6 +60,7 @@ pub(crate) struct ScheduleCtx<'a> {
     pub strict_trust: bool,
     pub format: OutputFormat,
     pub cancellation: &'a TaskCancellation,
+    pub js_overrides: &'a JsModulePolicyOverrides,
 }
 
 #[derive(Debug, Serialize)]
@@ -88,12 +89,13 @@ pub(crate) fn handle_schedule_cmd(
     ctx: &ScheduleCtx<'_>,
     sub: ScheduleCommands,
 ) -> Result<i32, Diagnostic> {
-    let loaded = load_project(
+    let loaded = load_project_with_policy(
         ctx.explicit_project,
         ctx.cwd,
         Some(ctx.active_ctx),
         ctx.use_cache,
         None,
+        Some(ctx.js_overrides),
     )?;
     let entries = collect_schedules(&loaded.project);
 
@@ -242,6 +244,8 @@ fn cmd_schedule_run(
         redactor.clone(),
     );
 
+    let js_module_policy =
+        resolve_js_module_policy(Some(&loaded.discovered.root), ctx.js_overrides);
     let mut ran = Vec::new();
     for _ in 0..ticks {
         for (item, spec) in &selected {
@@ -253,6 +257,7 @@ fn cmd_schedule_run(
                 context: ctx.active_ctx,
                 dry_run,
                 force: false,
+                max_parallel: None,
                 cwd_override: None,
                 cancellation: ctx.cancellation,
                 policy: &policy,
@@ -263,9 +268,15 @@ fn cmd_schedule_run(
                 passthrough_args: &spec.args,
                 tool_bin_dirs: &tool_bins,
                 tool_bridge: Some(Arc::clone(&tool_bridge) as _),
+                ospm_bridge: Some(Arc::new(OspmRegistry::new())),
+                state_bridge: Some(Arc::new(ProjectStateStore::for_project(
+                    &loaded.discovered.root,
+                ))),
+                state_scope_prefix: None,
                 vault_bridge: Some(Arc::clone(&vault_bridge) as _),
                 inventory_bridge: Some(Arc::clone(&inv_bridge) as _),
                 secret_resolver: Some(&resolver),
+                js_module_policy: js_module_policy.clone(),
                 stdout: None,
                 stderr: None,
             };

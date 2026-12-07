@@ -1,6 +1,6 @@
 //! Strict parsers and normalizers for `.vaelenv`, YAML, TOML, JSON, and JSONC.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 use indexmap::IndexMap;
@@ -8,9 +8,9 @@ use serde::Deserialize;
 use vaelhearth_core::{
     Diagnostic, DiagnosticCategory, DotenvImport, EntryFilter, EnvironmentEntry, FORMAT_VERSION,
     InventoryConfig, InventoryHost, JobDefinition, PathOperation, Project, RemoteModuleSpec,
-    ScheduleSpec, SourceSpan, StepDefinition, TaskAction, TaskDefinition, TaskHooks, TaskOutput,
-    TaskParameter, TaskParameterType, ToolDeclaration, ToolScope, VaultDeclaration,
-    WorkspaceConfig,
+    ScheduleSpec, SourceSpan, StepDefinition, StrategyConfig, TaskAction, TaskDefinition,
+    TaskHooks, TaskOutput, TaskParameter, TaskParameterType, ToolDeclaration, ToolTarget,
+    VaultDeclaration, WorkspaceConfig,
 };
 
 use crate::discovery::ConfigFormat;
@@ -29,7 +29,7 @@ struct RawProject {
     #[serde(default)]
     path: Vec<RawPathEntry>,
     #[serde(default)]
-    tools: Vec<RawTool>,
+    tools: Vec<RawToolEntry>,
     #[serde(default)]
     vaults: Vec<RawVault>,
     #[serde(default)]
@@ -106,6 +106,29 @@ struct RawPathDetailed {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RawToolEntry {
+    Shorthand(String),
+    Detailed(Box<RawTool>),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum OneOrManyStrings {
+    Single(String),
+    Many(Vec<String>),
+}
+
+impl OneOrManyStrings {
+    fn into_vec(self) -> Vec<String> {
+        match self {
+            Self::Single(s) => vec![s],
+            Self::Many(v) => v,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawTool {
     id: String,
@@ -113,14 +136,50 @@ struct RawTool {
     version: Option<String>,
     #[serde(default)]
     provider: Option<String>,
+    #[serde(default, alias = "scope")]
+    target: Option<ToolTarget>,
+    #[serde(default)]
+    os: Option<OneOrManyStrings>,
+    #[serde(default)]
+    repo: Option<String>,
+    #[serde(default, alias = "apiBase")]
+    api_base: Option<String>,
+    #[serde(default, alias = "assetPattern")]
+    asset_pattern: Option<String>,
+    #[serde(default, alias = "targetTemplates")]
+    target_templates: BTreeMap<String, String>,
+    #[serde(default, alias = "osMapping")]
+    os_mapping: BTreeMap<String, String>,
+    #[serde(default, alias = "archMapping")]
+    arch_mapping: BTreeMap<String, String>,
+    #[serde(default)]
+    include: Vec<String>,
+    #[serde(default)]
+    exclude: Vec<String>,
+    #[serde(default)]
+    libc: Option<String>,
+    #[serde(default, alias = "versionPrefix")]
+    version_prefix: Option<String>,
+    #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
+    format: Option<String>,
+    #[serde(default, alias = "stripComponents")]
+    strip_components: Option<usize>,
+    #[serde(default, alias = "binPath")]
+    bin_path: Option<String>,
+    #[serde(default, alias = "registryPath")]
+    registry_path: Option<String>,
+    #[serde(default, alias = "registryRef")]
+    registry_ref: Option<String>,
     #[serde(default)]
     url: Option<String>,
     #[serde(default)]
     sha256: Option<String>,
+    #[serde(default, alias = "checksumAsset")]
+    checksum_asset: Option<String>,
     #[serde(default)]
     binaries: Vec<String>,
-    #[serde(default)]
-    scope: ToolScope,
 }
 
 #[derive(Debug, Deserialize)]
@@ -147,7 +206,7 @@ struct RawTask {
     id: Option<String>,
     #[serde(default)]
     name: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "desc")]
     description: Option<String>,
     #[serde(default)]
     help: Option<String>,
@@ -179,8 +238,12 @@ struct RawTask {
     extends: Option<String>,
     #[serde(default)]
     template: bool,
+    #[serde(default, alias = "state")]
+    stateful: bool,
     #[serde(default)]
     parameters: Vec<RawTaskParam>,
+    #[serde(default)]
+    inputs: Option<RawTaskInputs>,
     #[serde(default)]
     outputs: IndexMap<String, TaskOutput>,
     #[serde(default, rename = "if")]
@@ -189,12 +252,27 @@ struct RawTask {
     force: Option<String>,
     #[serde(default)]
     timeout: Option<u64>,
+    #[serde(default)]
+    strategy: Option<RawStrategy>,
+    #[serde(default)]
+    matrix: Option<IndexMap<String, Vec<RawScalarDefault>>>,
     #[serde(default, alias = "continue_on_error")]
     allow_failure: bool,
     #[serde(default, alias = "cron")]
     schedule: Option<RawSchedule>,
     #[serde(default)]
     capabilities: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawStrategy {
+    #[serde(default)]
+    matrix: IndexMap<String, Vec<RawScalarDefault>>,
+    #[serde(default = "default_true", alias = "fail-fast")]
+    fail_fast: bool,
+    #[serde(default, alias = "max-parallel")]
+    max_parallel: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -273,6 +351,63 @@ struct RawRemote {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RawTaskInputs {
+    List(Vec<RawTaskParam>),
+    Map(IndexMap<String, RawTaskInputValue>),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RawScalarDefault {
+    Str(String),
+    Bool(bool),
+    Int(i64),
+}
+
+impl RawScalarDefault {
+    fn into_string(self) -> String {
+        match self {
+            Self::Str(s) => s,
+            Self::Bool(b) => b.to_string(),
+            Self::Int(n) => n.to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RawTaskInputValue {
+    Detail(RawTaskInputDetail),
+    Str(String),
+    Bool(bool),
+    Int(i64),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTaskInputDetail {
+    #[serde(default, rename = "type")]
+    kind: TaskParameterType,
+    #[serde(default)]
+    required: bool,
+    #[serde(default)]
+    default: Option<RawScalarDefault>,
+    #[serde(default, alias = "desc")]
+    description: Option<String>,
+    #[serde(default)]
+    long: Option<String>,
+    #[serde(default)]
+    short: Option<char>,
+    #[serde(default)]
+    position: Option<usize>,
+    #[serde(default)]
+    repeatable: bool,
+    #[serde(default, alias = "choices")]
+    selection: Vec<RawScalarDefault>,
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawTaskParam {
     name: String,
@@ -281,9 +416,19 @@ struct RawTaskParam {
     #[serde(default)]
     required: bool,
     #[serde(default)]
-    default: Option<String>,
-    #[serde(default)]
+    default: Option<RawScalarDefault>,
+    #[serde(default, alias = "desc")]
     description: Option<String>,
+    #[serde(default)]
+    long: Option<String>,
+    #[serde(default)]
+    short: Option<char>,
+    #[serde(default)]
+    position: Option<usize>,
+    #[serde(default)]
+    repeatable: bool,
+    #[serde(default, alias = "choices")]
+    selection: Vec<RawScalarDefault>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -293,10 +438,14 @@ struct RawJob {
     id: Option<String>,
     #[serde(default)]
     name: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "desc")]
     description: Option<String>,
     #[serde(default)]
     help: Option<String>,
+    #[serde(default)]
+    parameters: Vec<RawTaskParam>,
+    #[serde(default)]
+    inputs: Option<RawTaskInputs>,
     #[serde(default)]
     needs: Vec<String>,
     #[serde(default)]
@@ -307,6 +456,14 @@ struct RawJob {
     dotenv: Vec<RawDotenv>,
     #[serde(default, rename = "if")]
     if_condition: Option<String>,
+    #[serde(default)]
+    force: Option<String>,
+    #[serde(default)]
+    timeout: Option<u64>,
+    #[serde(default)]
+    strategy: Option<RawStrategy>,
+    #[serde(default)]
+    matrix: Option<IndexMap<String, Vec<RawScalarDefault>>>,
     #[serde(default)]
     cwd: Option<String>,
     #[serde(default, alias = "cron")]
@@ -347,6 +504,8 @@ struct RawStepDetailed {
     timeout: Option<u64>,
     #[serde(default, alias = "continue_on_error")]
     allow_failure: bool,
+    #[serde(default, alias = "state")]
+    stateful: bool,
 }
 
 /// Parses a static configuration file (`.vaelenv`, YAML, TOML, JSON, JSONC).
@@ -527,16 +686,7 @@ fn normalize_raw(path: &Path, raw: RawProject) -> Result<Project, Diagnostic> {
     let tools = raw
         .tools
         .into_iter()
-        .map(|t| ToolDeclaration {
-            id: t.id,
-            version: t.version,
-            provider: t.provider,
-            url: t.url,
-            sha256: t.sha256,
-            binaries: t.binaries,
-            scope: t.scope,
-            source: SourceSpan::new(source_path.clone(), 1, 1),
-        })
+        .map(|entry| normalize_tool_entry(entry, &source_path))
         .collect();
 
     let vaults = raw
@@ -758,17 +908,7 @@ fn normalize_tasks(
         hooks.before.extend(t.before);
         hooks.after.extend(t.after);
 
-        let parameters = t
-            .parameters
-            .into_iter()
-            .map(|p| TaskParameter {
-                name: p.name,
-                kind: p.kind,
-                required: p.required,
-                default: p.default,
-                description: p.description,
-            })
-            .collect();
+        let parameters = normalize_task_parameters(t.parameters, t.inputs);
 
         tasks.insert(
             key,
@@ -782,11 +922,16 @@ fn normalize_tasks(
                 hooks,
                 extends: t.extends,
                 template: t.template,
+                stateful: t.stateful,
                 parameters,
                 outputs: t.outputs,
                 if_condition: t.if_condition,
                 force: t.force,
                 timeout: t.timeout,
+                js_if_hook: None,
+                js_force_hook: None,
+                js_timeout_hook: None,
+                strategy: normalize_strategy(t.strategy, t.matrix),
                 allow_failure: t.allow_failure,
                 schedule: normalize_schedule(t.schedule, source_path),
                 capabilities: t.capabilities,
@@ -795,6 +940,136 @@ fn normalize_tasks(
         );
     }
     Ok(tasks)
+}
+
+fn normalize_strategy(
+    strategy: Option<RawStrategy>,
+    shorthand_matrix: Option<IndexMap<String, Vec<RawScalarDefault>>>,
+) -> Option<StrategyConfig> {
+    let convert_matrix =
+        |raw: IndexMap<String, Vec<RawScalarDefault>>| -> IndexMap<String, Vec<String>> {
+            raw.into_iter()
+                .map(|(k, vals)| {
+                    (
+                        k,
+                        vals.into_iter()
+                            .map(RawScalarDefault::into_string)
+                            .collect(),
+                    )
+                })
+                .collect()
+        };
+    match (strategy, shorthand_matrix) {
+        (Some(s), sh) => {
+            let matrix = if s.matrix.is_empty() {
+                sh.map_or_default(convert_matrix)
+            } else {
+                convert_matrix(s.matrix)
+            };
+            Some(StrategyConfig {
+                matrix,
+                fail_fast: s.fail_fast,
+                max_parallel: s.max_parallel,
+            })
+        }
+        (None, Some(sh)) => Some(StrategyConfig {
+            matrix: convert_matrix(sh),
+            fail_fast: true,
+            max_parallel: None,
+        }),
+        (None, None) => None,
+    }
+}
+
+fn raw_param_to_task_parameter(p: RawTaskParam) -> TaskParameter {
+    TaskParameter {
+        name: p.name,
+        kind: p.kind,
+        required: p.required,
+        default: p.default.map(RawScalarDefault::into_string),
+        description: p.description,
+        long: p.long,
+        short: p.short,
+        position: p.position,
+        repeatable: p.repeatable,
+        selection: p
+            .selection
+            .into_iter()
+            .map(RawScalarDefault::into_string)
+            .collect(),
+    }
+}
+
+fn normalize_task_parameters(
+    raw_params: Vec<RawTaskParam>,
+    raw_inputs: Option<RawTaskInputs>,
+) -> Vec<TaskParameter> {
+    let mut parameters: Vec<TaskParameter> = raw_params
+        .into_iter()
+        .map(raw_param_to_task_parameter)
+        .collect();
+    let Some(inputs) = raw_inputs else {
+        return parameters;
+    };
+    match inputs {
+        RawTaskInputs::List(items) => {
+            for p in items {
+                let param = raw_param_to_task_parameter(p);
+                if parameters
+                    .iter()
+                    .all(|existing| existing.name != param.name)
+                {
+                    parameters.push(param);
+                }
+            }
+        }
+        RawTaskInputs::Map(map) => {
+            for (name, val) in map {
+                let param = match val {
+                    RawTaskInputValue::Detail(d) => TaskParameter {
+                        name,
+                        kind: d.kind,
+                        required: d.required,
+                        default: d.default.map(RawScalarDefault::into_string),
+                        description: d.description,
+                        long: d.long,
+                        short: d.short,
+                        position: d.position,
+                        repeatable: d.repeatable,
+                        selection: d
+                            .selection
+                            .into_iter()
+                            .map(RawScalarDefault::into_string)
+                            .collect(),
+                    },
+                    RawTaskInputValue::Str(s) => TaskParameter {
+                        name,
+                        default: Some(s),
+                        ..TaskParameter::default()
+                    },
+                    RawTaskInputValue::Bool(b) => TaskParameter {
+                        name,
+                        kind: TaskParameterType::Bool,
+                        default: Some(b.to_string()),
+                        ..TaskParameter::default()
+                    },
+                    RawTaskInputValue::Int(n) => TaskParameter {
+                        name,
+                        kind: TaskParameterType::Int,
+                        default: Some(n.to_string()),
+                        ..TaskParameter::default()
+                    },
+                };
+                if parameters
+                    .iter()
+                    .all(|existing| existing.name != param.name)
+                {
+                    parameters.push(param);
+                }
+            }
+        }
+    }
+    parameters
 }
 
 fn normalize_jobs(
@@ -842,7 +1117,11 @@ fn normalize_jobs(
                         if_condition: s.if_condition,
                         force: s.force,
                         timeout: s.timeout,
+                        js_if_hook: None,
+                        js_force_hook: None,
+                        js_timeout_hook: None,
                         allow_failure: s.allow_failure,
+                        stateful: s.stateful,
                         js_handler: false,
                     });
                 }
@@ -855,6 +1134,7 @@ fn normalize_jobs(
                 name: j.name,
                 description: j.description,
                 help: j.help,
+                parameters: normalize_task_parameters(j.parameters, j.inputs),
                 needs: j.needs,
                 steps,
                 env: j.env,
@@ -864,6 +1144,12 @@ fn normalize_jobs(
                     .map(|d| normalize_dotenv(d, source_path))
                     .collect(),
                 if_condition: j.if_condition,
+                force: j.force,
+                timeout: j.timeout,
+                js_if_hook: None,
+                js_force_hook: None,
+                js_timeout_hook: None,
+                strategy: normalize_strategy(j.strategy, j.matrix),
                 cwd: j.cwd,
                 schedule: normalize_schedule(j.schedule, source_path),
                 source: SourceSpan::new(source_path, 1, 1),
@@ -871,6 +1157,45 @@ fn normalize_jobs(
         );
     }
     Ok(jobs)
+}
+
+fn normalize_tool_entry(entry: RawToolEntry, source_path: &str) -> ToolDeclaration {
+    let source = SourceSpan::new(source_path.to_owned(), 1, 1);
+    match entry {
+        RawToolEntry::Shorthand(id) => ToolDeclaration {
+            id,
+            source,
+            ..ToolDeclaration::default()
+        },
+        RawToolEntry::Detailed(t) => ToolDeclaration {
+            id: t.id,
+            version: t.version,
+            provider: t.provider,
+            target: t.target,
+            os: t.os.map_or_default(OneOrManyStrings::into_vec),
+            repo: t.repo,
+            api_base: t.api_base,
+            asset_pattern: t.asset_pattern,
+            target_templates: t.target_templates,
+            os_mapping: t.os_mapping,
+            arch_mapping: t.arch_mapping,
+            include: t.include,
+            exclude: t.exclude,
+            libc: t.libc,
+            version_prefix: t.version_prefix,
+            prerelease: t.prerelease,
+            format: t.format,
+            strip_components: t.strip_components,
+            bin_path: t.bin_path,
+            registry_path: t.registry_path,
+            registry_ref: t.registry_ref,
+            url: t.url,
+            sha256: t.sha256,
+            checksum_asset: t.checksum_asset,
+            binaries: t.binaries,
+            source,
+        },
+    }
 }
 
 fn normalize_dotenv(raw: RawDotenv, source_path: &str) -> DotenvImport {
@@ -1049,5 +1374,40 @@ jobs:
         )
         .expect("dotenv parses");
         assert_eq!(env.environment.len(), 2);
+    }
+
+    #[test]
+    fn parses_strategy_matrix_and_shorthand_matrix() {
+        let yaml = r#"
+format_version: 1
+tasks:
+  t:
+    state: true
+    matrix:
+      arch: [amd64, arm64]
+    run: "echo ${{ matrix.arch }}"
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        os: [linux, macos]
+        ver: [1, 2]
+    steps:
+      - run: "echo ${{ matrix.os }}-${{ matrix.ver }}"
+"#;
+        let p = parse_project_str(Path::new("vaelenv.yaml"), ConfigFormat::Yaml, yaml)
+            .expect("parses strategy");
+        assert!(p.tasks["t"].stateful);
+        let ts = p.tasks["t"].strategy.as_ref().unwrap();
+        assert!(ts.fail_fast);
+        assert_eq!(ts.matrix["arch"], vec!["amd64", "arm64"]);
+
+        let js = p.jobs["build"].strategy.as_ref().unwrap();
+        assert!(!js.fail_fast);
+        assert_eq!(js.max_parallel, Some(2));
+        assert_eq!(js.matrix["os"], vec!["linux", "macos"]);
+        assert_eq!(js.matrix["ver"], vec!["1", "2"]);
     }
 }
