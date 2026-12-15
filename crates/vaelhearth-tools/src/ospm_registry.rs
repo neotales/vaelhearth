@@ -2159,11 +2159,25 @@ mod tests {
 
     #[cfg(unix)]
     fn write_exec_shim(dir: &Path, name: &str, body: &str) {
-        use std::os::unix::fs::PermissionsExt;
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
 
+        // Write via a child `sh` rather than opening a writable fd in this
+        // process: parallel test `fork()`s can briefly inherit the fd across
+        // threads and trigger `ETXTBSY` on a later `execve`.
         let path = dir.join(name);
-        std::fs::write(&path, body).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "umask 022 && cat > \"$1\" && chmod 0755 \"$1\"", "sh"])
+            .arg(&path)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            let mut stdin = child.stdin.take().unwrap();
+            stdin.write_all(body.as_bytes()).unwrap();
+            drop(stdin);
+        }
+        assert!(child.wait().unwrap().success());
     }
 
     #[test]

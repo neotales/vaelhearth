@@ -31,7 +31,7 @@ jobs:
             target: x86_64-apple-darwin
             shell: bash
           - name: macOS arm64
-            os: macos-14
+            os: macos-15
             target: aarch64-apple-darwin
             shell: bash
           - name: Windows amd64
@@ -44,6 +44,11 @@ jobs:
             shell: pwsh
 
     steps:
+      - name: Disable autocrlf (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: git config --global core.autocrlf false
+
       - name: Checkout repository and submodules
         uses: actions/checkout@v4
         with:

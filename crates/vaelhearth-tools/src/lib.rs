@@ -68,6 +68,70 @@ pub fn default_data_home() -> PathBuf {
         .unwrap_or_else(|| std::env::temp_dir().join("vaelhearth-data"))
 }
 
+/// Strips a Windows verbatim-disk prefix (`\\?\C:\...`) back to a plain drive path (`C:\...`).
+///
+/// `std::fs::canonicalize` returns verbatim paths on Windows. Keeping that
+/// prefix would leak `\\?\` into `data_home`, persisted receipts, and `PATH`
+/// shims, where it is not valid user-facing syntax. Verbatim UNC paths
+/// (`\\?\UNC\...`) are left unchanged.
+#[cfg(windows)]
+fn strip_verbatim_drive_prefix(path: PathBuf) -> PathBuf {
+    let Some(text) = path.to_str() else {
+        return path;
+    };
+    let Some(rest) = text.strip_prefix(r"\\?\") else {
+        return path;
+    };
+    let mut chars = rest.chars();
+    let is_drive_path = matches!(chars.next(), Some(c) if c.is_ascii_alphabetic())
+        && matches!(chars.next(), Some(':'));
+    if is_drive_path && !rest.starts_with("UNC\\") {
+        PathBuf::from(rest)
+    } else {
+        path
+    }
+}
+
+/// Identity counterpart of the Windows verbatim-prefix stripping above.
+#[cfg(not(windows))]
+fn strip_verbatim_drive_prefix(path: PathBuf) -> PathBuf {
+    path
+}
+
+/// Canonicalizes the deepest existing ancestor of `path` and re-appends any
+/// non-existent trailing components.
+///
+/// This resolves OS-level prefix symlinks (`/var` -> `/private/var` on macOS,
+/// `/tmp` -> `/private/tmp`) once at the `data_home` root, while keeping paths
+/// created beneath it uncanonicalized so downstream symlink rejection inside
+/// `data_home` remains fail-closed. Returns `path` unchanged if no ancestor
+/// can be canonicalized.
+///
+/// On Windows, a verbatim-disk prefix returned by `std::fs::canonicalize`
+/// (`\\?\C:\...`) is stripped back to a plain drive path (`C:\...`) via
+/// [`strip_verbatim_drive_prefix`]; verbatim UNC prefixes are preserved.
+fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
+    let mut pending: Vec<PathBuf> = Vec::new();
+    let mut cursor = path;
+    loop {
+        if let Ok(canonical) = std::fs::canonicalize(cursor) {
+            let mut result = strip_verbatim_drive_prefix(canonical);
+            for component in pending.iter().rev() {
+                result.push(component);
+            }
+            return result;
+        }
+        let Some(file_name) = cursor.file_name() else {
+            return path.to_path_buf();
+        };
+        pending.push(PathBuf::from(file_name));
+        let Some(parent) = cursor.parent() else {
+            return path.to_path_buf();
+        };
+        cursor = parent;
+    }
+}
+
 /// Persisted lockfile (`vaelenv.lock`).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ToolLockfile {
@@ -191,9 +255,10 @@ impl ToolManager {
     /// Creates a manager rooted at `project_root` using `data_home` (or [`default_data_home`]).
     #[must_use]
     pub fn new(project_root: impl Into<PathBuf>, data_home: Option<PathBuf>) -> Self {
+        let data_home = canonicalize_existing_prefix(&data_home.unwrap_or_else(default_data_home));
         Self {
             project_root: project_root.into(),
-            data_home: data_home.unwrap_or_else(default_data_home),
+            data_home,
         }
     }
 
@@ -2466,5 +2531,36 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, "VH646");
         assert!(mgr.read_receipt("mytool", "1.0.1").is_none());
+    }
+
+    #[test]
+    fn canonicalize_existing_prefix_handles_existing_and_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        // `std::fs::canonicalize` returns a verbatim `\\?\C:\...` path on
+        // Windows; `canonicalize_existing_prefix` strips that prefix, so the
+        // expected value must be stripped the same way (identity on Unix).
+        let expected = strip_verbatim_drive_prefix(std::fs::canonicalize(dir.path()).unwrap());
+        assert_eq!(canonicalize_existing_prefix(dir.path()), expected);
+        let nested = dir.path().join("missing").join("child");
+        assert_eq!(
+            canonicalize_existing_prefix(&nested),
+            expected.join("missing").join("child")
+        );
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                strip_verbatim_drive_prefix(PathBuf::from(r"\\?\C:\Temp\x")),
+                PathBuf::from(r"C:\Temp\x")
+            );
+            assert_eq!(
+                strip_verbatim_drive_prefix(PathBuf::from(r"\\?\UNC\server\share\x")),
+                PathBuf::from(r"\\?\UNC\server\share\x")
+            );
+            assert!(
+                !canonicalize_existing_prefix(dir.path())
+                    .to_string_lossy()
+                    .starts_with(r"\\?\")
+            );
+        }
     }
 }
