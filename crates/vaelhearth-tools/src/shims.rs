@@ -25,8 +25,10 @@ pub fn default_user_bin_dir() -> PathBuf {
     {
         std::env::var_os("USERPROFILE")
             .or_else(|| std::env::var_os("HOME"))
-            .map(|h| PathBuf::from(h).join(".local").join("bin"))
-            .unwrap_or_else(|| std::env::temp_dir().join("vaelhearth-user-bin"))
+            .map_or_else(
+                || std::env::temp_dir().join("vaelhearth-user-bin"),
+                |h| PathBuf::from(h).join(".local").join("bin"),
+            )
     }
     #[cfg(not(windows))]
     {
@@ -47,9 +49,10 @@ pub fn default_host_bin_dir() -> PathBuf {
     }
     #[cfg(windows)]
     {
-        std::env::var_os("ProgramFiles")
-            .map(|p| PathBuf::from(p).join("vaelhearth").join("bin"))
-            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files\vaelhearth\bin"))
+        std::env::var_os("ProgramFiles").map_or_else(
+            || PathBuf::from(r"C:\Program Files\vaelhearth\bin"),
+            |p| PathBuf::from(p).join("vaelhearth").join("bin"),
+        )
     }
     #[cfg(not(windows))]
     {
@@ -170,15 +173,21 @@ pub fn resolve_binary_for_cwd(
     None
 }
 
-pub(crate) fn find_bin_in_dir(dir: &Path, binary: &str) -> Option<PathBuf> {
+/// Finds `binary` inside `dir`, probing `.exe`, `.cmd`, and `.bat` extensions on Windows when
+/// `binary` does not already carry one of those extensions.
+#[must_use]
+pub fn find_bin_in_dir(dir: &Path, binary: &str) -> Option<PathBuf> {
     let candidate = dir.join(binary);
     if candidate.is_file() {
         return Some(candidate);
     }
     #[cfg(windows)]
     {
-        let lower = binary.to_ascii_lowercase();
-        if !lower.ends_with(".exe") && !lower.ends_with(".cmd") && !lower.ends_with(".bat") {
+        if Path::new(binary).extension().is_none_or(|ext| {
+            !(ext.eq_ignore_ascii_case("exe")
+                || ext.eq_ignore_ascii_case("cmd")
+                || ext.eq_ignore_ascii_case("bat"))
+        }) {
             for ext in ["exe", "cmd", "bat"] {
                 let with_ext = dir.join(format!("{binary}.{ext}"));
                 if with_ext.is_file() {

@@ -28,8 +28,10 @@ struct RawProject {
     dotenv: Vec<RawDotenv>,
     #[serde(default)]
     path: Vec<RawPathEntry>,
-    #[serde(default)]
-    tools: Vec<RawToolEntry>,
+    #[serde(default, deserialize_with = "deserialize_present_value")]
+    tools: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "deserialize_present_value")]
+    packages: Option<serde_json::Value>,
     #[serde(default)]
     vaults: Vec<RawVault>,
     #[serde(default)]
@@ -46,6 +48,13 @@ struct RawProject {
 
 const fn default_format_version() -> u32 {
     FORMAT_VERSION
+}
+
+fn deserialize_present_value<'de, D>(deserializer: D) -> Result<Option<serde_json::Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    serde_json::Value::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Deserialize)]
@@ -675,6 +684,15 @@ fn normalize_raw(path: &Path, raw: RawProject) -> Result<Project, Diagnostic> {
         .at(SourceSpan::new(source_path, 1, 1)));
     }
 
+    if raw.packages.is_some() && raw.tools.is_some() {
+        return Err(Diagnostic::new(
+            DiagnosticCategory::Validation,
+            "VH102",
+            "cannot specify both `packages` and `tools` in the same configuration",
+        )
+        .at(SourceSpan::new(source_path, 1, 1)));
+    }
+
     let environment = normalize_env_entries(raw.env, &source_path)?;
     let dotenv = raw
         .dotenv
@@ -683,11 +701,13 @@ fn normalize_raw(path: &Path, raw: RawProject) -> Result<Project, Diagnostic> {
         .collect();
     let path_ops = normalize_path_ops(raw.path, &source_path)?;
 
-    let tools = raw
-        .tools
-        .into_iter()
-        .map(|entry| normalize_tool_entry(entry, &source_path))
-        .collect();
+    let tools = if let Some(packages_val) = raw.packages {
+        parse_packages_value(&packages_val, &source_path)?
+    } else if let Some(tools_val) = raw.tools {
+        parse_tools_value(&tools_val, &source_path)?
+    } else {
+        Vec::new()
+    };
 
     let vaults = raw
         .vaults
@@ -1159,6 +1179,343 @@ fn normalize_jobs(
     Ok(jobs)
 }
 
+/// Field names exclusive to legacy Vaelhearth `ToolDeclaration` objects.
+pub const VAELHEARTH_ONLY_TOOL_FIELDS: &[&str] = &[
+    "repo",
+    "api_base",
+    "apiBase",
+    "asset_pattern",
+    "assetPattern",
+    "target_templates",
+    "targetTemplates",
+    "os_mapping",
+    "osMapping",
+    "arch_mapping",
+    "archMapping",
+    "include",
+    "exclude",
+    "libc",
+    "version_prefix",
+    "versionPrefix",
+    "prerelease",
+    "format",
+    "strip_components",
+    "stripComponents",
+    "bin_path",
+    "binPath",
+    "registry_path",
+    "registryPath",
+    "registry_ref",
+    "registryRef",
+    "url",
+    "sha256",
+    "checksum_asset",
+    "checksumAsset",
+    "binaries",
+];
+
+/// Field names exclusive to Vaelget `DesiredPackageSpec` objects.
+pub const VAELGET_ONLY_PACKAGE_FIELDS: &[&str] = &[
+    "source",
+    "package",
+    "path",
+    "registry",
+    "ensure",
+    "arch",
+    "depends_on",
+    "dependsOn",
+    "reboot",
+    "reboot_reason",
+    "rebootReason",
+    "accept_demands",
+    "acceptDemands",
+    "side_by_side",
+    "sideBySide",
+];
+
+fn has_any_field(obj: &serde_json::Map<String, serde_json::Value>, fields: &[&str]) -> bool {
+    fields.iter().any(|field| obj.contains_key(*field))
+}
+
+/// Returns `true` if a string entry in `tools:` uses Vaelget shorthand syntax
+/// (`pkg@version`, `provider:pkg`, `./local`, `/abs`, or `*.vpkg`).
+#[must_use]
+pub fn is_vaelget_tool_shorthand(raw: &str) -> bool {
+    raw.contains('@')
+        || (raw.contains(':') && !raw.contains('/'))
+        || raw.starts_with("./")
+        || raw.starts_with('/')
+        || is_vpkg_extension(raw)
+}
+
+/// Returns `true` if a tool object entry has Vaelget-only package fields and no
+/// legacy Vaelhearth-only tool fields, using `has_key` to probe field presence.
+pub fn is_vaelget_tool_object_with<F>(mut has_key: F) -> bool
+where
+    F: FnMut(&str) -> bool,
+{
+    let has_legacy_fields = VAELHEARTH_ONLY_TOOL_FIELDS.iter().any(|f| has_key(f));
+    let has_package_fields = VAELGET_ONLY_PACKAGE_FIELDS.iter().any(|f| has_key(f));
+    !has_legacy_fields && has_package_fields
+}
+
+/// Parses a `packages` section (list, map, or detailed objects) via Vaelget's
+/// `MachineProfile::from_json_value` with `InstallScope::Project` defaults and converts
+/// each entry into a Vaelhearth [`ToolDeclaration`].
+///
+/// # Errors
+///
+/// Returns a validation diagnostic if the declaration exceeds Vaelget's bounds, fails
+/// manifest validation, specifies `ensure: absent`, or uses an unsupported provider scope.
+pub fn parse_packages_value(
+    packages_val: &serde_json::Value,
+    source_path: &str,
+) -> Result<Vec<ToolDeclaration>, Diagnostic> {
+    let encoded_len = serde_json::to_vec(packages_val).map_or(usize::MAX, |bytes| bytes.len());
+    if encoded_len > vaelget_manifest::MAX_MACHINE_PROFILE_BYTES {
+        return Err(Diagnostic::new(
+            DiagnosticCategory::Validation,
+            "VH117",
+            format!(
+                "packages configuration in {source_path} exceeds {} byte limit",
+                vaelget_manifest::MAX_MACHINE_PROFILE_BYTES
+            ),
+        )
+        .at(SourceSpan::new(source_path.to_owned(), 1, 1)));
+    }
+
+    let options = vaelget_manifest::MachineParseOptions::default()
+        .with_default_scope(vaelget_core::InstallScope::Project);
+    let profile = vaelget_manifest::MachineProfile::from_json_value(
+        &serde_json::json!({ "packages": packages_val }),
+        &options,
+    )
+    .map_err(|err| {
+        let msg = err.to_string();
+        let code = if msg.contains("does not support scope") {
+            "VH345"
+        } else {
+            "VH117"
+        };
+        Diagnostic::new(
+            DiagnosticCategory::Validation,
+            code,
+            format!("invalid packages declaration in {source_path}: {msg}"),
+        )
+        .at(SourceSpan::new(source_path.to_owned(), 1, 1))
+    })?;
+
+    profile
+        .packages
+        .into_iter()
+        .map(|spec| desired_package_to_tool_declaration(spec, source_path))
+        .collect()
+}
+
+/// Parses a `tools` section, preserving full backwards compatibility with legacy Vaelhearth
+/// [`ToolDeclaration`] entries while also accepting Vaelget concise map and `@version` forms.
+///
+/// # Errors
+///
+/// Returns a validation diagnostic if any entry is malformed or fails Vaelget validation.
+pub fn parse_tools_value(
+    tools_val: &serde_json::Value,
+    source_path: &str,
+) -> Result<Vec<ToolDeclaration>, Diagnostic> {
+    match tools_val {
+        serde_json::Value::Object(map) => parse_tools_map(tools_val, map, source_path),
+        serde_json::Value::Array(items) => parse_tools_array(items, source_path),
+        _ => Err(Diagnostic::new(
+            DiagnosticCategory::Validation,
+            "VH117",
+            format!("invalid `tools` section in {source_path}: expected list or map"),
+        )
+        .at(SourceSpan::new(source_path.to_owned(), 1, 1))),
+    }
+}
+
+fn parse_tools_map(
+    tools_val: &serde_json::Value,
+    map: &serde_json::Map<String, serde_json::Value>,
+    source_path: &str,
+) -> Result<Vec<ToolDeclaration>, Diagnostic> {
+    let uses_legacy = map.values().any(|val| {
+        val.as_object()
+            .is_some_and(|obj| has_any_field(obj, VAELHEARTH_ONLY_TOOL_FIELDS))
+    });
+    if !uses_legacy {
+        return parse_packages_value(tools_val, source_path);
+    }
+    let mut out = Vec::with_capacity(map.len());
+    for (key, val) in map {
+        if let Some(obj) = val.as_object()
+            && has_any_field(obj, VAELHEARTH_ONLY_TOOL_FIELDS)
+        {
+            let mut cloned = obj.clone();
+            cloned
+                .entry("id".to_owned())
+                .or_insert_with(|| serde_json::Value::String(key.clone()));
+            let raw: RawTool =
+                serde_json::from_value(serde_json::Value::Object(cloned)).map_err(|err| {
+                    Diagnostic::new(
+                        DiagnosticCategory::Validation,
+                        "VH117",
+                        format!("invalid tool entry {key:?} in {source_path}: {err}"),
+                    )
+                    .at(SourceSpan::new(source_path.to_owned(), 1, 1))
+                })?;
+            out.push(normalize_tool_entry(
+                RawToolEntry::Detailed(Box::new(raw)),
+                source_path,
+            ));
+        } else {
+            let mut single = serde_json::Map::new();
+            single.insert(key.clone(), val.clone());
+            out.extend(parse_packages_value(
+                &serde_json::Value::Object(single),
+                source_path,
+            )?);
+        }
+    }
+    Ok(out)
+}
+
+fn is_vpkg_extension(s: &str) -> bool {
+    Path::new(s)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("vpkg"))
+}
+
+fn parse_tools_array(
+    items: &[serde_json::Value],
+    source_path: &str,
+) -> Result<Vec<ToolDeclaration>, Diagnostic> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        match item {
+            serde_json::Value::String(s) => {
+                if is_vaelget_tool_shorthand(s) {
+                    out.extend(parse_packages_value(
+                        &serde_json::Value::Array(vec![item.clone()]),
+                        source_path,
+                    )?);
+                } else {
+                    out.push(normalize_tool_entry(
+                        RawToolEntry::Shorthand(s.clone()),
+                        source_path,
+                    ));
+                }
+            }
+            serde_json::Value::Object(obj) => {
+                if is_vaelget_tool_object_with(|k| obj.contains_key(k)) {
+                    out.extend(parse_packages_value(
+                        &serde_json::Value::Array(vec![item.clone()]),
+                        source_path,
+                    )?);
+                } else {
+                    let raw: RawTool = serde_json::from_value(item.clone()).map_err(|err| {
+                        Diagnostic::new(
+                            DiagnosticCategory::Validation,
+                            "VH117",
+                            format!("invalid tool entry in {source_path}: {err}"),
+                        )
+                        .at(SourceSpan::new(source_path.to_owned(), 1, 1))
+                    })?;
+                    out.push(normalize_tool_entry(
+                        RawToolEntry::Detailed(Box::new(raw)),
+                        source_path,
+                    ));
+                }
+            }
+            _ => {
+                return Err(Diagnostic::new(
+                    DiagnosticCategory::Validation,
+                    "VH117",
+                    format!("invalid tool entry in {source_path}: expected string or object"),
+                )
+                .at(SourceSpan::new(source_path.to_owned(), 1, 1)));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn desired_package_to_tool_declaration(
+    spec: vaelget_manifest::DesiredPackageSpec,
+    source_path: &str,
+) -> Result<ToolDeclaration, Diagnostic> {
+    let span = SourceSpan::new(source_path.to_owned(), 1, 1);
+    if spec.ensure == vaelget_manifest::EnsureState::Absent {
+        return Err(Diagnostic::new(
+            DiagnosticCategory::Validation,
+            "VH117",
+            format!(
+                "package {} in {source_path} specifies `ensure: absent`, which is not supported in Vaelhearth",
+                spec.id
+            ),
+        )
+        .at(span));
+    }
+
+    let scope = spec
+        .effective_scope(vaelget_core::InstallScope::Project)
+        .map_err(|err| {
+            Diagnostic::new(DiagnosticCategory::Validation, "VH345", err.to_string())
+                .at(span.clone())
+        })?;
+    let target = match scope {
+        vaelget_core::InstallScope::Project => ToolTarget::Project,
+        vaelget_core::InstallScope::User => ToolTarget::User,
+        vaelget_core::InstallScope::Global => ToolTarget::Host,
+    };
+
+    let version = match spec.ensure {
+        vaelget_manifest::EnsureState::Latest => Some("latest".to_owned()),
+        vaelget_manifest::EnsureState::Present => spec.version,
+        vaelget_manifest::EnsureState::Absent => unreachable!(),
+    };
+
+    let os = spec
+        .os
+        .unwrap_or_default()
+        .into_iter()
+        .map(|entry| entry.as_str().to_owned())
+        .collect();
+
+    let (id, provider, repo, url, registry_ref) = match spec.source {
+        vaelget_manifest::DesiredPackageSource::Vpkg {
+            package,
+            path,
+            registry,
+        } => {
+            let id = package.map_or_else(|| spec.id.to_string(), |p| p.to_string());
+            (id, Some("vpkg".to_owned()), None, path, registry)
+        }
+        vaelget_manifest::DesiredPackageSource::Ospm { provider, package } => {
+            let id = if package.is_empty() {
+                spec.id.to_string()
+            } else {
+                package.clone()
+            };
+            let repo = package.contains('/').then_some(package);
+            (id, Some(provider.as_str().to_owned()), repo, None, None)
+        }
+    };
+
+    Ok(ToolDeclaration {
+        id,
+        version,
+        provider,
+        target: Some(target),
+        os,
+        repo,
+        url,
+        registry_ref,
+        source: span,
+        ..ToolDeclaration::default()
+    })
+}
+
 fn normalize_tool_entry(entry: RawToolEntry, source_path: &str) -> ToolDeclaration {
     let source = SourceSpan::new(source_path.to_owned(), 1, 1);
     match entry {
@@ -1409,5 +1766,256 @@ jobs:
         assert_eq!(js.max_parallel, Some(2));
         assert_eq!(js.matrix["os"], vec!["linux", "macos"]);
         assert_eq!(js.matrix["ver"], vec!["1", "2"]);
+    }
+
+    #[test]
+    fn parses_packages_list_map_and_detailed_across_formats() {
+        let yaml = r#"
+format_version: 1
+packages:
+  - ripgrep@14.1.0
+  - brew:jq
+  - ./tools/custom.vpkg
+  - id: fd
+    version: "10.0.0"
+    os: [linux, macos]
+    ensure: latest
+"#;
+        let p = parse_project_str(Path::new("vaelenv.yaml"), ConfigFormat::Yaml, yaml)
+            .expect("yaml packages list parses");
+        assert_eq!(p.tools.len(), 4);
+        assert_eq!(p.tools[0].id, "ripgrep");
+        assert_eq!(p.tools[0].version.as_deref(), Some("14.1.0"));
+        assert_eq!(p.tools[0].provider.as_deref(), Some("vpkg"));
+        assert_eq!(p.tools[0].target, Some(ToolTarget::Project));
+
+        assert_eq!(p.tools[1].id, "jq");
+        assert_eq!(p.tools[1].provider.as_deref(), Some("brew"));
+        assert_eq!(p.tools[1].target, Some(ToolTarget::User));
+
+        assert_eq!(p.tools[2].id, "custom");
+        assert_eq!(p.tools[2].provider.as_deref(), Some("vpkg"));
+        assert_eq!(p.tools[2].url.as_deref(), Some("tools/custom.vpkg"));
+        assert_eq!(p.tools[2].target, Some(ToolTarget::Project));
+
+        assert_eq!(p.tools[3].id, "fd");
+        assert_eq!(p.tools[3].version.as_deref(), Some("latest"));
+        assert_eq!(p.tools[3].os, vec!["linux", "macos"]);
+
+        let toml_cfg = r#"
+format_version = 1
+
+[packages]
+ripgrep = "14.1.0"
+"brew:jq" = "*"
+"apt:curl" = "latest"
+"scoop:git" = "*"
+"winget:Git.Git" = "*"
+
+[packages.nextest]
+provider = "cargo"
+package = "cargo-nextest"
+version = "0.9.0"
+"#;
+        let tp = parse_project_str(Path::new("vaelenv.toml"), ConfigFormat::Toml, toml_cfg)
+            .expect("toml packages map parses");
+        let by_id: BTreeMap<&str, &ToolDeclaration> =
+            tp.tools.iter().map(|t| (t.id.as_str(), t)).collect();
+        assert_eq!(by_id["ripgrep"].target, Some(ToolTarget::Project));
+        assert_eq!(by_id["jq"].target, Some(ToolTarget::User));
+        assert_eq!(by_id["curl"].target, Some(ToolTarget::Host));
+        assert_eq!(by_id["curl"].version.as_deref(), Some("latest"));
+        assert_eq!(by_id["git"].target, Some(ToolTarget::User));
+        assert_eq!(by_id["Git.Git"].target, Some(ToolTarget::User));
+        assert_eq!(by_id["cargo-nextest"].provider.as_deref(), Some("cargo"));
+        assert_eq!(by_id["cargo-nextest"].target, Some(ToolTarget::Project));
+
+        let json_cfg = r#"{
+            "format_version": 1,
+            "packages": [
+                {
+                    "id": "rg",
+                    "source": { "type": "vpkg", "package": "ripgrep" },
+                    "version": "14.1.0"
+                }
+            ]
+        }"#;
+        let jp = parse_project_str(Path::new("vaelenv.json"), ConfigFormat::Json, json_cfg)
+            .expect("json detailed packages parses");
+        assert_eq!(jp.tools[0].id, "ripgrep");
+        assert_eq!(jp.tools[0].provider.as_deref(), Some("vpkg"));
+        assert_eq!(jp.tools[0].target, Some(ToolTarget::Project));
+    }
+
+    #[test]
+    fn tools_alias_supports_vaelget_concise_and_legacy_forms() {
+        let yaml_map = r#"
+format_version: 1
+tools:
+  ripgrep: "14.1.0"
+  "brew:jq": "*"
+"#;
+        let mp = parse_project_str(Path::new("vaelenv.yaml"), ConfigFormat::Yaml, yaml_map)
+            .expect("tools map parses");
+        assert_eq!(mp.tools.len(), 2);
+        let by_id: BTreeMap<&str, &ToolDeclaration> =
+            mp.tools.iter().map(|t| (t.id.as_str(), t)).collect();
+        assert_eq!(by_id["ripgrep"].version.as_deref(), Some("14.1.0"));
+        assert_eq!(by_id["jq"].provider.as_deref(), Some("brew"));
+        assert_eq!(by_id["jq"].target, Some(ToolTarget::User));
+
+        let yaml_mixed = r#"
+format_version: 1
+tools:
+  - "ripgrep@14.1.0"
+  - "brew:jq"
+  - id: "github:acme/hello"
+    apiBase: "https://example.test"
+    assetPattern: "hello-{version}.tar.gz"
+    checksumAsset: "SHA256SUMS"
+    binaries: ["hello"]
+"#;
+        let mx = parse_project_str(Path::new("vaelenv.yaml"), ConfigFormat::Yaml, yaml_mixed)
+            .expect("mixed tools list parses");
+        assert_eq!(mx.tools.len(), 3);
+        assert_eq!(mx.tools[0].id, "ripgrep");
+        assert_eq!(mx.tools[0].version.as_deref(), Some("14.1.0"));
+        assert_eq!(mx.tools[1].id, "jq");
+        assert_eq!(mx.tools[1].target, Some(ToolTarget::User));
+        assert_eq!(mx.tools[2].id, "github:acme/hello");
+        assert_eq!(
+            mx.tools[2].api_base.as_deref(),
+            Some("https://example.test")
+        );
+        assert_eq!(mx.tools[2].binaries, vec!["hello"]);
+    }
+
+    #[test]
+    fn rejects_both_packages_and_tools_invalid_scopes_and_bounds() {
+        let both = r#"
+format_version: 1
+packages: ["ripgrep"]
+tools: ["jq"]
+"#;
+        let err = parse_project_str(Path::new("vaelenv.yaml"), ConfigFormat::Yaml, both)
+            .expect_err("must reject both packages and tools");
+        assert_eq!(err.code, "VH102");
+
+        let both_with_null = r#"
+format_version: 1
+packages: ["ripgrep"]
+tools:
+"#;
+        let err_null = parse_project_str(
+            Path::new("vaelenv.yaml"),
+            ConfigFormat::Yaml,
+            both_with_null,
+        )
+        .expect_err("must reject both packages and null tools");
+        assert_eq!(err_null.code, "VH102");
+
+        let bad_apt_scope = r"
+format_version: 1
+packages:
+  - id: curl
+    provider: apt
+    scope: project
+";
+        let err_apt =
+            parse_project_str(Path::new("vaelenv.yaml"), ConfigFormat::Yaml, bad_apt_scope)
+                .expect_err("apt+project must fail");
+        assert_eq!(err_apt.code, "VH345");
+
+        let bad_winget_scope = r"
+format_version: 1
+packages:
+  - id: git
+    provider: winget
+    target: project
+";
+        let err_winget = parse_project_str(
+            Path::new("vaelenv.yaml"),
+            ConfigFormat::Yaml,
+            bad_winget_scope,
+        )
+        .expect_err("winget+project must fail");
+        assert_eq!(err_winget.code, "VH345");
+
+        let absent_pkg = r"
+format_version: 1
+packages:
+  - id: ripgrep
+    ensure: absent
+";
+        let err_absent =
+            parse_project_str(Path::new("vaelenv.yaml"), ConfigFormat::Yaml, absent_pkg)
+                .expect_err("ensure: absent must fail");
+        assert_eq!(err_absent.code, "VH117");
+
+        let unknown_field = r"
+format_version: 1
+packages:
+  - id: ripgrep
+    bogusField: true
+";
+        let err_unknown =
+            parse_project_str(Path::new("vaelenv.yaml"), ConfigFormat::Yaml, unknown_field)
+                .expect_err("unknown field must fail");
+        assert_eq!(err_unknown.code, "VH117");
+
+        let oversized = format!(
+            "format_version: 1\npackages:\n  ripgrep: \"{}\"\n",
+            "a".repeat(vaelget_manifest::MAX_MACHINE_PROFILE_BYTES + 64)
+        );
+        let err_size = parse_project_str(Path::new("vaelenv.yaml"), ConfigFormat::Yaml, &oversized)
+            .expect_err("oversized packages config must fail");
+        assert_eq!(err_size.code, "VH117");
+
+        let null_packages = "format_version: 1\npackages:\n";
+        let err_null_pkg =
+            parse_project_str(Path::new("vaelenv.yaml"), ConfigFormat::Yaml, null_packages)
+                .expect_err("null packages must fail");
+        assert_eq!(err_null_pkg.code, "VH117");
+
+        let mut deep = serde_json::json!("leaf");
+        for _ in 0..70 {
+            deep = serde_json::Value::Array(vec![deep]);
+        }
+        let err_depth =
+            parse_packages_value(&deep, "vaelenv.json").expect_err("depth > 64 must fail");
+        assert_eq!(err_depth.code, "VH117");
+    }
+
+    #[test]
+    fn rejects_packages_exceeding_max_value_nodes() {
+        let too_many_nodes =
+            serde_json::Value::Array(vec![
+                serde_json::Value::String("a".to_owned());
+                vaelget_manifest::MAX_VALUE_NODES + 1
+            ]);
+        let err_nodes = parse_packages_value(&too_many_nodes, "vaelenv.json")
+            .expect_err("nodes > MAX_VALUE_NODES must fail");
+        assert_eq!(err_nodes.code, "VH117");
+        assert!(
+            err_nodes.message.contains("maximum node count"),
+            "unexpected node bound error: {}",
+            err_nodes.message
+        );
+    }
+
+    #[test]
+    fn allows_large_manifest_with_small_packages_section() {
+        let big_unrelated_manifest = format!(
+            "format_version: 1\npackages:\n  - ripgrep@14.1.0\nenv:\n  BIG_PAD: \"{}\"\n",
+            "x".repeat(vaelget_manifest::MAX_MACHINE_PROFILE_BYTES + 4096)
+        );
+        let big_ok = parse_project_str(
+            Path::new("vaelenv.yaml"),
+            ConfigFormat::Yaml,
+            &big_unrelated_manifest,
+        )
+        .expect("large manifest with small packages section must succeed");
+        assert_eq!(big_ok.tools.len(), 1);
+        assert_eq!(big_ok.tools[0].id, "ripgrep");
     }
 }

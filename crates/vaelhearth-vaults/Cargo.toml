@@ -16,10 +16,7 @@ vaelhearth-core.workspace = true
 vael-mod-vaults.workspace = true
 vaelhearth-policy.workspace = true
 neotales-age.workspace = true
-neotales-vaults-core.workspace = true
 neotales-vaults.workspace = true
-neotales-vaults-age-json.workspace = true
-neotales-vaults-age-sqlite.workspace = true
 serde.workspace = true
 
 [dev-dependencies]

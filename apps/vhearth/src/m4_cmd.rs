@@ -9,11 +9,12 @@ use neotales_env::{EnvDiff, Shell};
 use serde::Serialize;
 use vaelhearth_config::{ENTRY_FILENAMES, ExportFormat, export_project};
 use vaelhearth_core::{Diagnostic, DiagnosticCategory, PathOperation};
-use vaelhearth_policy::SecretRedactor;
+use vaelhearth_policy::{SecretRedactor, should_redact_key};
 use vaelhearth_runtime::{
     JsModulePolicyOverrides, clear_eval_cache, eval_cache_status, load_project,
-    load_project_with_policy, resolve_environment, validate_project,
+    load_project_with_policy, resolve_environment_with_managed_env, validate_project,
 };
+use vaelhearth_tools::vaelget::{current_target_os, resolve_vaelget_project_env};
 use vaelhearth_tools::{ToolManager, default_data_home, shims};
 use vaelhearth_vaults::VaultManager;
 
@@ -260,28 +261,173 @@ fn cmd_shell_activate(
         } else {
             std::env::split_paths(&prev_joined).collect()
         };
-        let current_path = std::env::var("PATH").unwrap_or_default();
-        let mut cleaned_parts: Vec<PathBuf> = std::env::split_paths(&current_path)
+        let prev_managed_raw = std::env::var("__VH_PREV_MANAGED_ENV").unwrap_or_default();
+        let prev_managed_env: BTreeMap<String, Option<String>> = if prev_managed_raw.is_empty() {
+            BTreeMap::new()
+        } else {
+            serde_json::from_str::<BTreeMap<String, Option<String>>>(&prev_managed_raw)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|(k, _)| is_allowed_hook_env_key(k))
+                .collect()
+        };
+
+        let current_env: BTreeMap<String, String> = std::env::vars().collect();
+        let current_path =
+            lookup_env_value(&current_env, "PATH").map_or_default(|(_, v)| v.clone());
+        let cleaned_parts: Vec<PathBuf> = std::env::split_paths(&current_path)
             .filter(|entry| !prev_dirs.iter().any(|p| p == entry))
             .collect();
 
+        let mut cleaned_env = current_env.clone();
+        remove_env_case_aware(&mut cleaned_env, "__VH_PREV_TOOL_PATHS");
+        remove_env_case_aware(&mut cleaned_env, "__VH_PREV_MANAGED_ENV");
+        for (key, prior_opt) in &prev_managed_env {
+            if key.eq_ignore_ascii_case("PATH") {
+                continue;
+            }
+            match prior_opt {
+                Some(old) => set_env_case_aware(&mut cleaned_env, key, old.clone()),
+                None => remove_env_case_aware(&mut cleaned_env, key),
+            }
+        }
+        if let Ok(cleaned_path) = std::env::join_paths(&cleaned_parts) {
+            set_env_case_aware(
+                &mut cleaned_env,
+                "PATH",
+                cleaned_path.to_string_lossy().into_owned(),
+            );
+        }
+
+        let mut next_managed_overrides: BTreeMap<String, String> = BTreeMap::new();
         let mut next_added = Vec::new();
         if let Some(ref loaded_proj) = loaded {
+            let vget_env = resolve_vaelget_project_env(&loaded_proj.discovered.root, &cleaned_env)?;
+            let vget_overrides = vget_env.apply_to_env(&cleaned_env, current_target_os());
+
+            let mut expansion_env: BTreeMap<String, String> = cleaned_env
+                .iter()
+                .filter(|(k, _)| !should_redact_key(k))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            for (k, v) in vget_overrides {
+                if !is_allowed_hook_env_key(&k) {
+                    continue;
+                }
+                if !should_redact_key(&k) {
+                    set_env_case_aware(&mut expansion_env, &k, v.clone());
+                }
+                set_env_case_aware(&mut next_managed_overrides, &k, v);
+            }
+
+            for entry in &loaded_proj.project.environment {
+                if entry.secret
+                    || should_redact_key(&entry.key)
+                    || entry.value.starts_with("nv://")
+                    || !is_allowed_hook_env_key(&entry.key)
+                {
+                    continue;
+                }
+                let expanded = neotales_env::expand_with(&entry.value, |var| {
+                    if should_redact_key(var) {
+                        None
+                    } else {
+                        lookup_env_value(&expansion_env, var).map(|(_, v)| v.as_str())
+                    }
+                })
+                .map_err(|err| {
+                    Diagnostic::new(
+                        DiagnosticCategory::Validation,
+                        "VH122",
+                        format!("environment interpolation failed: {err}"),
+                    )
+                    .at(entry.source.clone())
+                })?;
+                set_env_case_aware(&mut expansion_env, &entry.key, expanded.clone());
+                set_env_case_aware(&mut next_managed_overrides, &entry.key, expanded);
+            }
+
+            next_managed_overrides
+                .retain(|k, v| lookup_env_value(&cleaned_env, k).map(|(_, old)| old) != Some(v));
+
+            let push_unique_path = |list: &mut Vec<PathBuf>, p: PathBuf| {
+                if !list.contains(&p) {
+                    list.push(p);
+                }
+            };
+            for dir in &vget_env.path_entries {
+                push_unique_path(&mut next_added, dir.clone());
+            }
             let tool_mgr = ToolManager::new(&loaded_proj.discovered.root, None);
-            let tool_bins = tool_mgr.activated_bin_dirs(&loaded_proj.project);
-            for dir in tool_bins {
-                next_added.push(PathBuf::from(dir));
+            for dir in tool_mgr.activated_bin_dirs(&loaded_proj.project) {
+                push_unique_path(&mut next_added, PathBuf::from(dir));
             }
             for op in &loaded_proj.project.path {
-                if let PathOperation::Prepend { path: p, .. } = op {
-                    next_added.push(PathBuf::from(p));
+                if op.filter().matches(std::env::consts::OS, active_ctx)
+                    && let PathOperation::Prepend { path: p, .. } = op
+                {
+                    push_unique_path(&mut next_added, PathBuf::from(p));
                 }
             }
         }
 
-        let mut new_path_parts = next_added.clone();
-        new_path_parts.append(&mut cleaned_parts);
+        let mut next_prev_managed: BTreeMap<String, Option<String>> = BTreeMap::new();
+        for key in next_managed_overrides.keys() {
+            let prior = lookup_env_value(&cleaned_env, key).map(|(_, v)| v.clone());
+            next_prev_managed.insert(key.clone(), prior);
+        }
+
         let mut diff = EnvDiff::new();
+        for (key, prior_opt) in &prev_managed_env {
+            if key.eq_ignore_ascii_case("PATH")
+                || contains_env_case_aware(&next_managed_overrides, key)
+            {
+                continue;
+            }
+            match prior_opt {
+                Some(old) => {
+                    if lookup_env_value(&current_env, key).map(|(_, v)| v) != Some(old) {
+                        diff.set(key, old).map_err(|e| {
+                            Diagnostic::new(DiagnosticCategory::Validation, "VH360", e.to_string())
+                        })?;
+                    }
+                }
+                None => {
+                    if lookup_env_value(&current_env, key).is_some() {
+                        diff.unset(key).map_err(|e| {
+                            Diagnostic::new(DiagnosticCategory::Validation, "VH360", e.to_string())
+                        })?;
+                    }
+                }
+            }
+        }
+        for (key, val) in &next_managed_overrides {
+            if lookup_env_value(&current_env, key).map(|(_, v)| v) != Some(val) {
+                diff.set(key, val).map_err(|e| {
+                    Diagnostic::new(DiagnosticCategory::Validation, "VH360", e.to_string())
+                })?;
+            }
+        }
+
+        if next_prev_managed.is_empty() {
+            if !prev_managed_raw.is_empty() {
+                diff.unset("__VH_PREV_MANAGED_ENV").map_err(|e| {
+                    Diagnostic::new(DiagnosticCategory::Validation, "VH360", e.to_string())
+                })?;
+            }
+        } else {
+            let serialized = serde_json::to_string(&next_prev_managed).map_err(|e| {
+                Diagnostic::new(DiagnosticCategory::Internal, "VH701", e.to_string())
+            })?;
+            if serialized != prev_managed_raw {
+                diff.set("__VH_PREV_MANAGED_ENV", serialized).map_err(|e| {
+                    Diagnostic::new(DiagnosticCategory::Validation, "VH360", e.to_string())
+                })?;
+            }
+        }
+
+        let mut new_path_parts = next_added.clone();
+        new_path_parts.extend(cleaned_parts);
         if let Ok(joined_path) = std::env::join_paths(&new_path_parts) {
             let next_path_str = joined_path.to_string_lossy().into_owned();
             if next_path_str != current_path {
@@ -297,11 +443,13 @@ fn cmd_shell_activate(
                 })?;
             }
         } else if let Ok(joined_prev) = std::env::join_paths(&next_added) {
-            diff.set(
-                "__VH_PREV_TOOL_PATHS",
-                joined_prev.to_string_lossy().into_owned(),
-            )
-            .map_err(|e| Diagnostic::new(DiagnosticCategory::Validation, "VH360", e.to_string()))?;
+            let joined_prev_str = joined_prev.to_string_lossy().into_owned();
+            if joined_prev_str != prev_joined {
+                diff.set("__VH_PREV_TOOL_PATHS", joined_prev_str)
+                    .map_err(|e| {
+                        Diagnostic::new(DiagnosticCategory::Validation, "VH360", e.to_string())
+                    })?;
+            }
         }
         print!("{}", diff.render(parsed_shell));
         return Ok(0);
@@ -309,11 +457,17 @@ fn cmd_shell_activate(
 
     let loaded = loaded.expect("non-hook errors returned early");
     let redactor = SecretRedactor::new();
+    let base_env: BTreeMap<String, String> = std::env::vars().collect();
+    let vget_env = resolve_vaelget_project_env(&loaded.discovered.root, &base_env)?;
+    let vget_overrides = vget_env.apply_to_env(&base_env, current_target_os());
     let tool_mgr = ToolManager::new(&loaded.discovered.root, None);
-    let tool_bins = tool_mgr.activated_bin_dirs(&loaded.project);
+    let tool_bins = merge_bin_dirs(
+        &vget_env.path_entries,
+        tool_mgr.activated_bin_dirs(&loaded.project),
+    );
     let vault_mgr = VaultManager::from_project(&loaded.discovered.root, &loaded.project)?;
     let secret_fn = |uri: &str| vault_mgr.get_uri(uri, &redactor);
-    let resolved = resolve_environment(
+    let resolved = resolve_environment_with_managed_env(
         &loaded.project,
         &loaded.discovered.root,
         std::env::consts::OS,
@@ -325,6 +479,7 @@ fn cmd_shell_activate(
         &tool_bins,
         &redactor,
         Some(&secret_fn),
+        &vget_overrides,
     )?;
 
     let mut baseline: IndexMap<String, String> = IndexMap::new();
@@ -341,8 +496,16 @@ fn cmd_shell_activate(
         if k.eq_ignore_ascii_case("PATH") {
             continue;
         }
-        if baseline.get(k) != Some(v) {
-            diff.set(k, v).map_err(|e| {
+        let (baseline_key, baseline_val) = if cfg!(windows) {
+            baseline
+                .iter()
+                .find(|(bk, _)| bk.eq_ignore_ascii_case(k))
+                .map_or((k.as_str(), None), |(bk, bv)| (bk.as_str(), Some(bv)))
+        } else {
+            (k.as_str(), baseline.get(k))
+        };
+        if baseline_val != Some(v) {
+            diff.set(baseline_key, v).map_err(|e| {
                 Diagnostic::new(DiagnosticCategory::Validation, "VH360", e.to_string())
             })?;
         }
@@ -373,6 +536,95 @@ fn cmd_shell_activate(
     };
     print!("{rendered}");
     Ok(0)
+}
+
+fn merge_bin_dirs(vget_paths: &[PathBuf], tool_bins: Vec<String>) -> Vec<String> {
+    let mut out = Vec::with_capacity(vget_paths.len() + tool_bins.len());
+    for dir in vget_paths {
+        let s = dir.to_string_lossy().into_owned();
+        if !out.contains(&s) {
+            out.push(s);
+        }
+    }
+    for dir in tool_bins {
+        if !out.contains(&dir) {
+            out.push(dir);
+        }
+    }
+    out
+}
+
+fn is_allowed_hook_env_key(key: &str) -> bool {
+    let mut chars = key.bytes();
+    let valid_ident = matches!(chars.next(), Some(b) if b.is_ascii_alphabetic() || b == b'_')
+        && chars.all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if !valid_ident {
+        return false;
+    }
+    let upper = key.to_ascii_uppercase();
+    if upper.starts_with("__VH_PREV_") {
+        return false;
+    }
+    vaelget_core::validate_env_key(&upper).is_ok()
+}
+
+fn lookup_env_value<'a>(
+    env: &'a BTreeMap<String, String>,
+    key: &str,
+) -> Option<(&'a String, &'a String)> {
+    lookup_env_value_with(env, key, cfg!(windows))
+}
+
+fn lookup_env_value_with<'a>(
+    env: &'a BTreeMap<String, String>,
+    key: &str,
+    case_insensitive: bool,
+) -> Option<(&'a String, &'a String)> {
+    if let Some(pair) = env.get_key_value(key) {
+        return Some(pair);
+    }
+    if case_insensitive {
+        return env.iter().find(|(k, _)| k.eq_ignore_ascii_case(key));
+    }
+    None
+}
+
+fn contains_env_case_aware(env: &BTreeMap<String, String>, key: &str) -> bool {
+    lookup_env_value(env, key).is_some()
+}
+
+fn set_env_case_aware(env: &mut BTreeMap<String, String>, key: &str, value: String) {
+    set_env_case_aware_with(env, key, value, cfg!(windows));
+}
+
+fn set_env_case_aware_with(
+    env: &mut BTreeMap<String, String>,
+    key: &str,
+    value: String,
+    case_insensitive: bool,
+) {
+    if case_insensitive
+        && let Some(existing_key) = env.keys().find(|k| k.eq_ignore_ascii_case(key)).cloned()
+    {
+        env.insert(existing_key, value);
+        return;
+    }
+    env.insert(key.to_owned(), value);
+}
+
+fn remove_env_case_aware(env: &mut BTreeMap<String, String>, key: &str) {
+    if cfg!(windows) {
+        let keys: Vec<String> = env
+            .keys()
+            .filter(|k| k.eq_ignore_ascii_case(key))
+            .cloned()
+            .collect();
+        for k in keys {
+            env.remove(&k);
+        }
+    } else {
+        env.remove(key);
+    }
 }
 
 pub(crate) fn handle_config_cmd(
@@ -839,5 +1091,46 @@ fn toml_value_to_string(v: &toml::Value) -> String {
     match v {
         toml::Value::String(s) => s.clone(),
         other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hook_env_key_filter_rejects_blocked_internal_and_invalid_keys() {
+        assert!(is_allowed_hook_env_key("JAVA_HOME"));
+        assert!(is_allowed_hook_env_key("Java_Home"));
+        assert!(!is_allowed_hook_env_key("BAD-KEY"));
+        assert!(!is_allowed_hook_env_key("1BAD"));
+        assert!(!is_allowed_hook_env_key(""));
+        assert!(!is_allowed_hook_env_key("PATH"));
+        assert!(!is_allowed_hook_env_key("Path"));
+        assert!(!is_allowed_hook_env_key("LD_PRELOAD"));
+        assert!(!is_allowed_hook_env_key("ld_library_path"));
+        assert!(!is_allowed_hook_env_key("DYLD_INSERT_LIBRARIES"));
+        assert!(!is_allowed_hook_env_key("PROMPT_COMMAND"));
+        assert!(!is_allowed_hook_env_key("prompt_command"));
+        assert!(!is_allowed_hook_env_key("BASH_ENV"));
+        assert!(!is_allowed_hook_env_key("NODE_OPTIONS"));
+        assert!(!is_allowed_hook_env_key("GIT_SSH_COMMAND"));
+        assert!(!is_allowed_hook_env_key("__VH_PREV_MANAGED_ENV"));
+        assert!(!is_allowed_hook_env_key("__vh_prev_tool_paths"));
+    }
+
+    #[test]
+    fn windows_case_insensitive_env_helpers_override_in_place() {
+        let mut overrides = BTreeMap::new();
+        set_env_case_aware_with(&mut overrides, "Java_Home", r"C:\vpkg\jdk".to_owned(), true);
+        set_env_case_aware_with(&mut overrides, "JAVA_HOME", r"C:\proj\jdk".to_owned(), true);
+
+        assert_eq!(overrides.len(), 1);
+        assert_eq!(
+            lookup_env_value_with(&overrides, "java_home", true)
+                .map(|(k, v)| (k.as_str(), v.as_str())),
+            Some(("Java_Home", r"C:\proj\jdk"))
+        );
+        assert!(!overrides.contains_key("JAVA_HOME"));
     }
 }

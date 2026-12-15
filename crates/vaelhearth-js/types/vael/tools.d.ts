@@ -6,6 +6,7 @@ declare module "vael:tools" {
 
   export type ToolProvider =
     | "default"
+    | "vpkg"
     | "aqua"
     | "github"
     | "gitlab"

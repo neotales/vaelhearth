@@ -20,7 +20,8 @@ Supported `ProjectConfig` properties:
 - `env?: Record<string, string | number | boolean | { value: string; secret?: boolean }>`
 - `dotenv?: Array<string | { path: string; required?: boolean; os?: string; contexts?: string[] }>`
 - `path?: Array<string | { prepend?: string; append?: string; os?: string; contexts?: string[] }>`
-- `tools?: Array<string | ToolSpec>` — see [`vael:tools`](vael-tools.md#types) for full `ToolProvider`, `ToolTarget` (`"project" | "user" | "host"`), and mise/Aqua matching fields.
+- `packages?: Array<string | PackageSpec> | Record<string, string | PackageSpec>` — shared Vaelget package declarations (list of `"pkg@version"` / `"provider:pkg"` / detailed objects, or map of `{ id: version | PackageSpec }`). Mutually exclusive with `tools`.
+- `tools?: Array<string | ToolSpec>` — see [`vael:tools`](vael-tools.md#types) for full `ToolProvider`, `ToolTarget` (`"project" | "user" | "host"`), and mise/Aqua matching fields. Mutually exclusive with `packages`.
 - `vaults?: Array<{ name: string; driver: string; path?: string; url?: string; identity?: string; recipient?: string; options?: Record<string, string> }>`
 - `inventory?: { hosts?: Record<string, InventoryHostConfig>; groups?: Record<string, string[]> }`
 - `remotes?: Array<{ name: string; url: string; commit: string; subdir?: string }>`

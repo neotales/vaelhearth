@@ -555,10 +555,7 @@ packages:
             registry_path: Some(dir.path().to_string_lossy().into_owned()),
             ..ToolDeclaration::default()
         };
-        let linux = Target {
-            os: "linux".into(),
-            arch: "x86_64".into(),
-        };
+        let linux = Target::new("linux", "x86_64");
         let AquaPlan::GithubRelease {
             asset_name,
             format,
@@ -572,10 +569,7 @@ packages:
         assert_eq!(format, "tar.gz");
         assert_eq!(binaries, vec!["gh_2.50.0_linux_amd64/bin/gh:gh"]);
 
-        let win = Target {
-            os: "windows".into(),
-            arch: "aarch64".into(),
-        };
+        let win = Target::new("windows", "aarch64");
         let AquaPlan::GithubRelease {
             asset_name: win_asset,
             format: win_fmt,

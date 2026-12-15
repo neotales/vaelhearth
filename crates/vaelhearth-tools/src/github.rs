@@ -402,12 +402,10 @@ pub fn select_github_asset<'a>(
             url: a.browser_download_url.clone(),
         })
         .collect();
-    let opts = AssetOptions {
-        target_templates: tool.target_templates.clone(),
-        os_mapping: tool.os_mapping.clone(),
-        arch_mapping: tool.arch_mapping.clone(),
-        ..AssetOptions::default()
-    };
+    let mut opts = AssetOptions::default();
+    opts.target_templates.clone_from(&tool.target_templates);
+    opts.os_mapping.clone_from(&tool.os_mapping);
+    opts.arch_mapping.clone_from(&tool.arch_mapping);
 
     if let Ok(sel) = select_asset(&ospm_assets, target, tag, &opts)
         && let Some(found) = candidates.iter().copied().find(|a| a.name == sel.name)
@@ -463,7 +461,7 @@ fn narrow_by_target_tokens<'a>(
             .or_else(|| match target.host_libc() {
                 LinuxLibc::Glibc => Some("gnu"),
                 LinuxLibc::Musl => Some("musl"),
-                LinuxLibc::Unknown => None,
+                _ => None,
             });
         if let Some(tag_libc) = want_libc {
             let by_libc: Vec<&GithubAsset> = hits
@@ -819,10 +817,7 @@ mod tests {
             mk("ripgrep-14.1.0-x86_64-unknown-linux-musl.tar.gz.sha256"),
             mk("ripgrep-14.1.0-aarch64-apple-darwin.tar.gz"),
         ];
-        let target = Target {
-            os: "linux".into(),
-            arch: "x86_64".into(),
-        };
+        let target = Target::new("linux", "x86_64");
         let mut tool = ToolDeclaration {
             id: "ripgrep".into(),
             libc: Some("musl".into()),
@@ -844,10 +839,7 @@ mod tests {
 
         tool.exclude.clear();
         tool.asset_pattern = Some("ripgrep-{version}-{arch}-apple-darwin.tar.gz".into());
-        let mac = Target {
-            os: "macos".into(),
-            arch: "aarch64".into(),
-        };
+        let mac = Target::new("macos", "aarch64");
         let picked_mac = select_github_asset(&assets, &mac, "v14.1.0", &tool).unwrap();
         assert_eq!(
             picked_mac.name,

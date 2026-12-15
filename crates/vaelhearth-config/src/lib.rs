@@ -13,4 +13,8 @@ pub use discovery::{
 };
 pub use export::{ExportFormat, export_project};
 pub use merge::merge_projects;
-pub use parsers::{parse_project_str, parse_static_file, parse_vaelenv_dotenv, strip_jsonc};
+pub use parsers::{
+    VAELGET_ONLY_PACKAGE_FIELDS, VAELHEARTH_ONLY_TOOL_FIELDS, is_vaelget_tool_object_with,
+    is_vaelget_tool_shorthand, parse_packages_value, parse_project_str, parse_static_file,
+    parse_tools_value, parse_vaelenv_dotenv, strip_jsonc,
+};

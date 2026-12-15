@@ -32,6 +32,11 @@ serde_yaml.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 url.workspace = true
+vaelget-config.workspace = true
+vaelget-core.workspace = true
+vaelget-installer.workspace = true
+vaelget-manifest.workspace = true
+vaelget-state.workspace = true
 
 [dev-dependencies]
 flate2 = "1"

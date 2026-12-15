@@ -199,5 +199,21 @@ mod tests {
             }
             ProviderResolution::Skipped { .. } => panic!("github must run on linux"),
         }
+
+        let vpkg = ToolDeclaration {
+            id: "ripgrep".to_owned(),
+            version: Some("14.1.0".to_owned()),
+            provider: Some("vpkg".to_owned()),
+            ..ToolDeclaration::default()
+        };
+        for os in ["linux", "macos", "windows"] {
+            match resolve_provider(&vpkg, os, None).unwrap() {
+                ProviderResolution::Ready(r) => {
+                    assert_eq!(r.provider, ToolProvider::Vpkg);
+                    assert_eq!(r.target, ToolTarget::Project);
+                }
+                ProviderResolution::Skipped { .. } => panic!("vpkg must run on {os}"),
+            }
+        }
     }
 }

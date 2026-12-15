@@ -433,22 +433,8 @@ fn find_spec(name: &str) -> Option<&'static BackendSpec> {
 fn resolve_executable(bin: &str, path_env: Option<&str>) -> Option<PathBuf> {
     if let Some(paths) = path_env {
         for dir in std::env::split_paths(paths) {
-            let direct = dir.join(bin);
-            if direct.is_file() {
-                return Some(direct);
-            }
-            #[cfg(windows)]
-            {
-                let lower = bin.to_ascii_lowercase();
-                if !lower.ends_with(".exe") && !lower.ends_with(".cmd") && !lower.ends_with(".bat")
-                {
-                    for ext in ["exe", "cmd", "bat"] {
-                        let with_ext = dir.join(format!("{bin}.{ext}"));
-                        if with_ext.is_file() {
-                            return Some(with_ext);
-                        }
-                    }
-                }
+            if let Some(found) = crate::shims::find_bin_in_dir(&dir, bin) {
+                return Some(found);
             }
         }
     }
@@ -516,11 +502,10 @@ fn map_packages(pkgs: Vec<Package>) -> Vec<OspmPackageInfo> {
 }
 
 fn query_options(opts: &OspmOpOptions) -> QueryOptions {
-    QueryOptions {
-        version: opts.version.clone(),
-        flags: opts.extra_args.clone(),
-        ..QueryOptions::default()
-    }
+    let mut query = QueryOptions::default();
+    query.version.clone_from(&opts.version);
+    query.flags.clone_from(&opts.extra_args);
+    query
 }
 
 fn action_options(version: Option<&str>, extra_args: &[String]) -> ActionOptions {
@@ -2229,6 +2214,12 @@ mod tests {
                 r#"#!/bin/sh
 DB="{db}"
 cmd="$1"; shift
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -y|--) shift ;;
+    *) break ;;
+  esac
+done
 case "$cmd" in
   install) echo "$1|1.9.0" >> "$DB" ;;
   uninstall) (grep -v "^$1|" "$DB" > "$DB.tmp" || true) && mv "$DB.tmp" "$DB" ;;
@@ -2319,14 +2310,16 @@ if [ "$1" = "info" ]; then cat "{db}"; fi
 DB="{db}"
 if [ "$1" = "tool" ]; then
   shift
-  case "$1" in
+  sub="$1"; shift
+  if [ "${{1:-}}" = "--" ]; then shift; fi
+  case "$sub" in
     install)
-      spec="$2"
+      spec="$1"
       name="${{spec%%==*}}"
       echo "$name v0.9.1" >> "$DB"
       ;;
     uninstall)
-      (grep -v "^$2 " "$DB" > "$DB.tmp" || true) && mv "$DB.tmp" "$DB"
+      (grep -v "^$1 " "$DB" > "$DB.tmp" || true) && mv "$DB.tmp" "$DB"
       ;;
     list) cat "$DB" ;;
   esac
@@ -2384,7 +2377,7 @@ fi
         std::fs::write(
             &shim,
             format!(
-                "@echo off\r\nif /I \"%~1\"==\"install\" (\r\n  >> \"{db}\" echo %~2^|1.9.0\r\n  exit /b 0\r\n)\r\nif /I \"%~1\"==\"uninstall\" (\r\n  break> \"{db}\"\r\n  exit /b 0\r\n)\r\nif /I \"%~1\"==\"list\" (\r\n  type \"{db}\"\r\n  exit /b 0\r\n)\r\n",
+                "@echo off\r\nif /I \"%~1\"==\"install\" goto do_install\r\nif /I \"%~1\"==\"uninstall\" goto do_uninstall\r\nif /I \"%~1\"==\"list\" goto do_list\r\nexit /b 0\r\n:do_install\r\nshift\r\n:skip_flags\r\nif \"%~1\"==\"-y\" (shift & goto skip_flags)\r\nif \"%~1\"==\"--\" (shift & goto skip_flags)\r\n>> \"{db}\" echo %~1^|1.9.0\r\nexit /b 0\r\n:do_uninstall\r\nbreak> \"{db}\"\r\nexit /b 0\r\n:do_list\r\ntype \"{db}\"\r\nexit /b 0\r\n",
                 db = db.display()
             ),
         )

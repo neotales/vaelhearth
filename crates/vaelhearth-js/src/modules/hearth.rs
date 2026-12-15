@@ -272,23 +272,88 @@ fn ingest_path_section<'js>(config: &Object<'js>, project: &mut Project) -> Resu
     Ok(())
 }
 
+fn js_value_to_json<'js>(
+    ctx: &Ctx<'js>,
+    val: &Value<'js>,
+    depth: usize,
+    nodes: &mut usize,
+) -> Result<serde_json::Value> {
+    if depth > vaelget_manifest::MAX_VALUE_DEPTH {
+        return Err(throw_js_error(
+            ctx,
+            "VH117",
+            "packages/tools configuration exceeds maximum nesting depth",
+        ));
+    }
+    *nodes += 1;
+    if *nodes > vaelget_manifest::MAX_VALUE_NODES {
+        return Err(throw_js_error(
+            ctx,
+            "VH117",
+            "packages/tools configuration exceeds maximum node count",
+        ));
+    }
+    if val.is_null() {
+        return Ok(serde_json::Value::Null);
+    }
+    if let Some(b) = val.as_bool() {
+        return Ok(serde_json::Value::Bool(b));
+    }
+    if let Some(i) = val.as_int() {
+        return Ok(serde_json::Value::Number(serde_json::Number::from(i)));
+    }
+    if let Some(f) = val.as_float() {
+        let Some(num) = serde_json::Number::from_f64(f) else {
+            return Err(throw_js_error(
+                ctx,
+                "VH117",
+                "non-finite number in packages/tools configuration",
+            ));
+        };
+        return Ok(serde_json::Value::Number(num));
+    }
+    if let Some(s) = val.as_string() {
+        return Ok(serde_json::Value::String(s.to_string()?));
+    }
+    if let Some(arr) = val.as_array() {
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr.iter::<Value<'js>>() {
+            let item = item?;
+            if item.is_undefined() {
+                return Err(throw_js_error(
+                    ctx,
+                    "VH117",
+                    "undefined array element in packages/tools configuration",
+                ));
+            }
+            out.push(js_value_to_json(ctx, &item, depth + 1, nodes)?);
+        }
+        return Ok(serde_json::Value::Array(out));
+    }
+    if let Some(obj) = val.as_object() {
+        let mut map = serde_json::Map::new();
+        for prop in obj.props::<String, Value<'js>>() {
+            let (k, v) = prop?;
+            if v.is_undefined() {
+                continue;
+            }
+            map.insert(k, js_value_to_json(ctx, &v, depth + 1, nodes)?);
+        }
+        return Ok(serde_json::Value::Object(map));
+    }
+    Err(throw_js_error(
+        ctx,
+        "VH117",
+        "unsupported value type in packages/tools configuration",
+    ))
+}
+
 fn ingest_tools_and_vaults<'js>(
     ctx: &Ctx<'js>,
     config: &Object<'js>,
     project: &mut Project,
 ) -> Result<()> {
-    if let Ok(Some(tools_arr)) = config.get::<_, Option<rquickjs::Array<'js>>>("tools") {
-        for item in tools_arr.iter::<Value<'js>>() {
-            let item = item?;
-            project
-                .tools
-                .push(vael_mod_ospm::parse_tool_declaration_value(
-                    ctx,
-                    &item,
-                    "vaelenv.ts",
-                )?);
-        }
-    }
+    ingest_packages_or_tools(ctx, config, project)?;
 
     if let Ok(Some(vaults_arr)) = config.get::<_, Option<rquickjs::Array<'js>>>("vaults") {
         for item in vaults_arr.iter::<Object<'js>>() {
@@ -318,6 +383,82 @@ fn ingest_tools_and_vaults<'js>(
         }
     }
     Ok(())
+}
+
+fn ingest_packages_or_tools<'js>(
+    ctx: &Ctx<'js>,
+    config: &Object<'js>,
+    project: &mut Project,
+) -> Result<()> {
+    let packages_prop: Option<Value<'js>> = config.get("packages").ok();
+    let tools_prop: Option<Value<'js>> = config.get("tools").ok();
+    let has_packages = packages_prop.as_ref().is_some_and(|v| !v.is_undefined());
+    let has_tools = tools_prop.as_ref().is_some_and(|v| !v.is_undefined());
+
+    if has_packages && has_tools {
+        return Err(throw_js_error(
+            ctx,
+            "VH102",
+            "cannot specify both `packages` and `tools` in the same configuration",
+        ));
+    }
+
+    if has_packages && let Some(pkg_val) = packages_prop {
+        let mut nodes = 0usize;
+        let json_val = js_value_to_json(ctx, &pkg_val, 1, &mut nodes)?;
+        let parsed = vaelhearth_config::parse_packages_value(&json_val, "vaelenv.ts")
+            .map_err(|d| throw_js_error(ctx, &d.code, &d.message))?;
+        project.tools.extend(parsed);
+        return Ok(());
+    }
+
+    let Some(tools_val) = tools_prop.filter(|v| !v.is_undefined()) else {
+        return Ok(());
+    };
+
+    if let Some(tools_arr) = tools_val.as_array() {
+        let mut nodes = 0usize;
+        for item in tools_arr.iter::<Value<'js>>() {
+            let item = item?;
+            if js_tool_entry_uses_vaelget(&item)? {
+                let json_item = js_value_to_json(ctx, &item, 1, &mut nodes)?;
+                let parsed = vaelhearth_config::parse_packages_value(
+                    &serde_json::Value::Array(vec![json_item]),
+                    "vaelenv.ts",
+                )
+                .map_err(|d| throw_js_error(ctx, &d.code, &d.message))?;
+                project.tools.extend(parsed);
+            } else {
+                project
+                    .tools
+                    .push(vael_mod_ospm::parse_tool_declaration_value(
+                        ctx,
+                        &item,
+                        "vaelenv.ts",
+                    )?);
+            }
+        }
+    } else {
+        let mut nodes = 0usize;
+        let json_val = js_value_to_json(ctx, &tools_val, 1, &mut nodes)?;
+        let parsed = vaelhearth_config::parse_tools_value(&json_val, "vaelenv.ts")
+            .map_err(|d| throw_js_error(ctx, &d.code, &d.message))?;
+        project.tools.extend(parsed);
+    }
+    Ok(())
+}
+
+fn js_tool_entry_uses_vaelget(item: &Value<'_>) -> Result<bool> {
+    if let Some(s) = item.as_string() {
+        let s = s.to_string()?;
+        return Ok(vaelhearth_config::is_vaelget_tool_shorthand(&s));
+    }
+    if let Some(obj) = item.as_object() {
+        return Ok(vaelhearth_config::is_vaelget_tool_object_with(|k| {
+            obj.contains_key(k).unwrap_or(false)
+        }));
+    }
+    Ok(false)
 }
 
 fn ingest_inventory_and_remotes<'js>(
@@ -400,4 +541,95 @@ fn ingest_inventory_and_remotes<'js>(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use vaelhearth_core::ToolTarget;
+
+    use crate::{VaelJsOptions, eval_config_file};
+
+    #[test]
+    fn define_config_and_default_export_parse_packages_and_reject_conflicts() {
+        let dir = tempfile::tempdir().unwrap();
+        let ts_path = dir.path().join(".vaelenv.ts");
+        std::fs::write(
+            &ts_path,
+            r#"
+import { defineConfig } from "vael:hearth";
+export default defineConfig({
+  packages: {
+    ripgrep: "14.1.0",
+    "brew:jq": "*",
+    "apt:curl": "latest",
+  },
+});
+"#,
+        )
+        .unwrap();
+
+        let eval = eval_config_file(&ts_path, VaelJsOptions::new(dir.path()))
+            .expect(".vaelenv.ts packages must evaluate");
+        assert_eq!(eval.project.tools.len(), 3);
+        let jq = eval
+            .project
+            .tools
+            .iter()
+            .find(|t| t.id == "jq")
+            .expect("jq present");
+        assert_eq!(jq.provider.as_deref(), Some("brew"));
+        assert_eq!(jq.target, Some(ToolTarget::User));
+        let curl = eval
+            .project
+            .tools
+            .iter()
+            .find(|t| t.id == "curl")
+            .expect("curl present");
+        assert_eq!(curl.target, Some(ToolTarget::Host));
+        assert_eq!(curl.version.as_deref(), Some("latest"));
+
+        let default_export_path = dir.path().join("vaelenv.ts");
+        std::fs::write(
+            &default_export_path,
+            r#"
+export default {
+  packages: ["ripgrep@14.1.0", { id: "scoop-tool", provider: "scoop", package: "bat" }],
+};
+"#,
+        )
+        .unwrap();
+        let eval_def = eval_config_file(&default_export_path, VaelJsOptions::new(dir.path()))
+            .expect("export default packages must evaluate");
+        assert_eq!(eval_def.project.tools.len(), 2);
+        assert_eq!(eval_def.project.tools[1].target, Some(ToolTarget::User));
+
+        std::fs::write(
+            &ts_path,
+            r#"
+import { defineConfig } from "vael:hearth";
+export default defineConfig({
+  packages: ["ripgrep"],
+  tools: ["jq"],
+});
+"#,
+        )
+        .unwrap();
+        let conflict = eval_config_file(&ts_path, VaelJsOptions::new(dir.path()))
+            .expect_err("must reject both packages and tools");
+        assert!(conflict.message.contains("VH102"), "got: {conflict:?}");
+
+        std::fs::write(
+            &ts_path,
+            r#"
+import { defineConfig } from "vael:hearth";
+export default defineConfig({
+  packages: [{ id: "curl", provider: "apt", scope: "project" }],
+});
+"#,
+        )
+        .unwrap();
+        let bad_scope = eval_config_file(&ts_path, VaelJsOptions::new(dir.path()))
+            .expect_err("must reject apt+project");
+        assert!(bad_scope.message.contains("VH345"), "got: {bad_scope:?}");
+    }
 }

@@ -1554,7 +1554,7 @@ fn create_fake_choco(root: &Path) -> std::ffi::OsString {
         use std::os::unix::fs::PermissionsExt;
         let choco = bin_dir.join("choco");
         let script = format!(
-            "#!/bin/sh\nset -e\ncase \"$1\" in\n  install)\n    echo \"$*\" >> '{}'\n    echo \"$2|1.9.0\" >> '{}'\n    ;;\n  list)\n    if [ -f '{}' ]; then cat '{}'; fi\n    ;;\nesac\n",
+            "#!/bin/sh\nset -e\ncase \"$1\" in\n  install)\n    echo \"$*\" >> '{}'\n    shift\n    while [ \"$#\" -gt 0 ]; do case \"$1\" in -y|--) shift ;; *) break ;; esac; done\n    echo \"$1|1.9.0\" >> '{}'\n    ;;\n  list)\n    if [ -f '{}' ]; then cat '{}'; fi\n    ;;\nesac\n",
             log.display(),
             db.display(),
             db.display(),
@@ -1567,7 +1567,7 @@ fn create_fake_choco(root: &Path) -> std::ffi::OsString {
     {
         let choco = bin_dir.join("choco.cmd");
         let script = format!(
-            "@echo off\r\nif \"%~1\"==\"install\" (\r\n  >>\"{}\" echo %*\r\n  >>\"{}\" echo %~2^|1.9.0\r\n  exit /b 0\r\n)\r\nif \"%~1\"==\"list\" (\r\n  if exist \"{}\" type \"{}\"\r\n  exit /b 0\r\n)\r\nexit /b 0\r\n",
+            "@echo off\r\nif \"%~1\"==\"install\" goto do_install\r\nif \"%~1\"==\"list\" goto do_list\r\nexit /b 0\r\n:do_install\r\n>>\"{}\" echo %*\r\nshift\r\n:skip_flags\r\nif \"%~1\"==\"-y\" (shift & goto skip_flags)\r\nif \"%~1\"==\"--\" (shift & goto skip_flags)\r\n>>\"{}\" echo %~1^|1.9.0\r\nexit /b 0\r\n:do_list\r\nif exist \"{}\" type \"{}\"\r\nexit /b 0\r\n",
             log.display(),
             db.display(),
             db.display(),
@@ -1631,7 +1631,7 @@ task("install_terraform", {
     let choco_log = std::fs::read_to_string(root.join("choco-log.txt")).unwrap();
     assert_eq!(
         choco_log.lines().collect::<Vec<_>>(),
-        vec!["install terraform -y"]
+        vec!["install -y -- terraform"]
     );
 
     let state_val = run_vh(

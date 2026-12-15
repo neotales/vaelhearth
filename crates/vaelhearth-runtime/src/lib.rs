@@ -17,6 +17,7 @@ pub use state::ProjectStateStore;
 
 pub use env_resolver::{
     ResolvedEnvEntry, ResolvedEnvironment, SecretResolverFn, current_platform, resolve_environment,
+    resolve_environment_with_managed_env,
 };
 pub use executor::{
     ExecutionOptions, JobRunReport, StepRunResult, TaskCancellation, TaskRunReport, TaskRunResult,

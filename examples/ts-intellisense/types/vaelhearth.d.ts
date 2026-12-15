@@ -23733,7 +23733,7 @@ declare module "vael:exec" {
  */
 declare module "vael:hearth" {
   import type { JobDefinition, TaskDefinition } from "vael:tasks";
-  import type { ToolSpec } from "vael:tools";
+  import type { ToolProvider, ToolSpec, ToolTarget } from "vael:tools";
 
   export type EnvValue =
     | string
@@ -23809,11 +23809,42 @@ declare module "vael:hearth" {
     exclude?: string[];
   }
 
+  export type PackageScope = "project" | "user" | "global";
+
+  export interface PackageSpec {
+    id?: string;
+    provider?: ToolProvider | (string & {});
+    package?: string;
+    path?: string;
+    registry?: string;
+    version?: string;
+    scope?: PackageScope;
+    target?: ToolTarget | PackageScope;
+    ensure?: "present" | "latest";
+    os?: string | string[];
+    arch?: string | string[];
+    dependsOn?: string[];
+    depends_on?: string[];
+    reboot?: "never" | "if_required" | "always";
+    rebootReason?: string;
+    reboot_reason?: string;
+    acceptDemands?: string[];
+    accept_demands?: string[];
+    sideBySide?: boolean;
+    side_by_side?: boolean;
+    source?: Record<string, unknown>;
+  }
+
+  export type PackagesConfig =
+    | Array<string | PackageSpec>
+    | Record<string, string | PackageSpec>;
+
   export interface ProjectConfig {
     context?: string;
     env?: Record<string, EnvValue>;
     dotenv?: DotenvEntry[];
     path?: PathEntry[];
+    packages?: PackagesConfig;
     tools?: ToolSpec[];
     vaults?: VaultConfig[];
     inventory?: InventoryConfig;
@@ -24186,6 +24217,7 @@ declare module "vael:tools" {
 
   export type ToolProvider =
     | "default"
+    | "vpkg"
     | "aqua"
     | "github"
     | "gitlab"

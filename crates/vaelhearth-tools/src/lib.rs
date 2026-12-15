@@ -10,6 +10,7 @@ pub mod github;
 pub mod ospm_registry;
 pub mod providers;
 pub mod shims;
+pub mod vaelget;
 
 pub use ospm_registry::OspmRegistry;
 
@@ -302,8 +303,29 @@ impl ToolManager {
                     target: target_triple.clone(),
                 },
                 Ok(ProviderResolution::Ready(res)) => {
-                    let version = t.version.clone().unwrap_or_else(|| "latest".to_owned());
-                    let installed = self.read_receipt(&t.id, &version).is_some();
+                    let vpkg_status = if res.provider == ToolProvider::Vpkg {
+                        let env_map: std::collections::BTreeMap<String, String> =
+                            std::env::vars().collect();
+                        crate::vaelget::inspect_vaelget_project_package(
+                            &self.project_root,
+                            &res.effective_id,
+                            t.version.as_deref(),
+                            &env_map,
+                        )
+                        .ok()
+                        .flatten()
+                    } else {
+                        None
+                    };
+                    let version = t
+                        .version
+                        .clone()
+                        .or_else(|| vpkg_status.as_ref().map(|s| s.version.clone()))
+                        .unwrap_or_else(|| "latest".to_owned());
+                    let installed = self.read_receipt(&t.id, &version).is_some()
+                        || vpkg_status
+                            .as_ref()
+                            .is_some_and(|s| s.active && Path::new(&s.install_dir).is_dir());
                     PlannedTool {
                         id: t.id.clone(),
                         version,
@@ -396,6 +418,41 @@ impl ToolManager {
                     tool,
                 )?;
                 self.lock_aqua_plan(tool, plan, target_triple)
+            }
+            ToolProvider::Vpkg => {
+                let env_map: std::collections::BTreeMap<String, String> =
+                    std::env::vars().collect();
+                let vpkg_status = crate::vaelget::inspect_vaelget_project_package(
+                    &self.project_root,
+                    &resolved.effective_id,
+                    tool.version.as_deref(),
+                    &env_map,
+                )?;
+                if let Some(pkg) = vpkg_status {
+                    Ok(LockedToolEntry {
+                        id: tool.id.clone(),
+                        version: tool.version.clone().unwrap_or(pkg.version),
+                        provider: Some("vpkg".to_owned()),
+                        target: target_triple.to_owned(),
+                        url: tool.url.clone().unwrap_or(pkg.source),
+                        sha256: tool.sha256.clone().unwrap_or(pkg.manifest_sha256),
+                        binaries: if pkg.binaries.is_empty() {
+                            default_bins
+                        } else {
+                            pkg.binaries
+                        },
+                    })
+                } else {
+                    Ok(LockedToolEntry {
+                        id: tool.id.clone(),
+                        version: tool.version.clone().unwrap_or_else(|| "latest".to_owned()),
+                        provider: Some("vpkg".to_owned()),
+                        target: target_triple.to_owned(),
+                        url: tool.url.clone().unwrap_or_default(),
+                        sha256: tool.sha256.clone().unwrap_or_default(),
+                        binaries: default_bins,
+                    })
+                }
             }
             other => Ok(LockedToolEntry {
                 id: tool.id.clone(),
@@ -697,6 +754,7 @@ impl ToolManager {
             ToolProvider::Aqua => self.install_aqua_tool(tool, &resolved, locked)?,
             ToolProvider::Cargo => self.install_cargo_tool(tool, &resolved)?,
             ToolProvider::Go => self.install_go_tool(tool, &resolved)?,
+            ToolProvider::Vpkg => self.install_vpkg_tool(tool, &resolved)?,
             other => self.install_ospm_tool(tool, other, &resolved)?,
         };
         Ok(ToolInstallOutcome::Installed(receipt))
@@ -1187,6 +1245,48 @@ impl ToolManager {
         Ok(receipt)
     }
 
+    fn install_vpkg_tool(
+        &self,
+        tool: &ToolDeclaration,
+        resolved: &ResolvedProvider,
+    ) -> Result<ToolReceipt, Diagnostic> {
+        let env_map: std::collections::BTreeMap<String, String> = std::env::vars().collect();
+        if let Some(pkg) = crate::vaelget::inspect_vaelget_project_package(
+            &self.project_root,
+            &resolved.effective_id,
+            tool.version.as_deref(),
+            &env_map,
+        )? && pkg.active
+            && Path::new(&pkg.install_dir).is_dir()
+        {
+            let bin_dir = Path::new(&pkg.install_dir).join("bin");
+            let binaries = if pkg.binaries.is_empty() && !tool.binaries.is_empty() {
+                tool.binaries.clone()
+            } else {
+                pkg.binaries
+            };
+            return Ok(build_receipt(
+                tool,
+                Some("vpkg"),
+                &pkg.version,
+                &pkg.manifest_sha256,
+                &pkg.source,
+                &bin_dir,
+                binaries,
+                resolved.target,
+                &self.project_root,
+            ));
+        }
+        Err(Diagnostic::new(
+            DiagnosticCategory::Tool,
+            "VH652",
+            format!(
+                "vpkg package {:?} is not installed in Vaelget project state; install it with `vget install`",
+                tool.id
+            ),
+        ))
+    }
+
     fn install_ospm_tool(
         &self,
         tool: &ToolDeclaration,
@@ -1363,9 +1463,11 @@ impl ToolManager {
         let mut results = Vec::new();
         let host_os = std::env::consts::OS;
         for tool in &project.tools {
-            if let Ok(ProviderResolution::Skipped { .. }) = resolve_provider(tool, host_os, None) {
-                continue;
-            }
+            let resolved = match resolve_provider(tool, host_os, None) {
+                Ok(ProviderResolution::Skipped { .. }) => continue,
+                Ok(ProviderResolution::Ready(r)) => Some(r),
+                Err(_) => None,
+            };
             let version = tool
                 .version
                 .clone()
@@ -1376,6 +1478,12 @@ impl ToolManager {
                 })
                 .unwrap_or_else(|| "latest".to_owned());
             let Some(receipt) = self.read_receipt(&tool.id, &version) else {
+                if let Some(ref res) = resolved
+                    && res.provider == ToolProvider::Vpkg
+                {
+                    results.push(self.verify_vpkg_tool(tool, res, version));
+                    continue;
+                }
                 results.push(ToolVerifyEntry {
                     id: tool.id.clone(),
                     version,
@@ -1420,6 +1528,48 @@ impl ToolManager {
             }
         }
         Ok(results)
+    }
+
+    fn verify_vpkg_tool(
+        &self,
+        tool: &ToolDeclaration,
+        resolved: &ResolvedProvider,
+        version: String,
+    ) -> ToolVerifyEntry {
+        let env_map: std::collections::BTreeMap<String, String> = std::env::vars().collect();
+        match crate::vaelget::inspect_vaelget_project_package(
+            &self.project_root,
+            &resolved.effective_id,
+            tool.version.as_deref(),
+            &env_map,
+        ) {
+            Ok(Some(pkg)) if pkg.active && Path::new(&pkg.install_dir).is_dir() => {
+                ToolVerifyEntry {
+                    id: tool.id.clone(),
+                    version: pkg.version,
+                    ok: true,
+                    reason: "verified (vaelget)".to_owned(),
+                }
+            }
+            Ok(Some(pkg)) => ToolVerifyEntry {
+                id: tool.id.clone(),
+                version: pkg.version,
+                ok: false,
+                reason: "inactive or missing vaelget install directory".to_owned(),
+            },
+            Ok(None) => ToolVerifyEntry {
+                id: tool.id.clone(),
+                version,
+                ok: false,
+                reason: "not installed in vaelget state".to_owned(),
+            },
+            Err(err) => ToolVerifyEntry {
+                id: tool.id.clone(),
+                version,
+                ok: false,
+                reason: err.message,
+            },
+        }
     }
 
     /// Lists receipted tools (project-matched or all installed).

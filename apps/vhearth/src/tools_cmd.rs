@@ -1,5 +1,6 @@
 //! CLI handlers for `vh tool`, `vh runtime`, `vh use`, and `vh self use`.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -9,7 +10,8 @@ use vaelhearth_core::{
     Diagnostic, DiagnosticCategory, Project, SourceSpan, ToolDeclaration, ToolTarget,
 };
 use vaelhearth_policy::{CapabilityPolicy, SecretRedactor};
-use vaelhearth_runtime::{load_project, resolve_environment};
+use vaelhearth_runtime::{load_project, resolve_environment_with_managed_env};
+use vaelhearth_tools::vaelget::{current_target_os, resolve_vaelget_project_env};
 use vaelhearth_tools::{RuntimeManager, ToolInstallOutcome, ToolManager, default_data_home, shims};
 
 use crate::OutputFormat;
@@ -599,7 +601,25 @@ pub(crate) fn exec_shim_binary(binary: &str, args: &[OsString]) -> i32 {
     let project_root = loaded.as_ref().map(|l| l.discovered.root.as_path());
     let project = loaded.as_ref().map(|l| &l.project);
 
-    let Some(target_exe) = shims::resolve_binary_for_cwd(project_root, project, &data_home, binary)
+    let base_env: BTreeMap<String, String> = std::env::vars().collect();
+    let vget_env = if let Some(root) = project_root {
+        match resolve_vaelget_project_env(root, &base_env) {
+            Ok(env) => Some(env),
+            Err(diag) => {
+                eprintln!("vh: {diag}");
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
+
+    let vget_exe = vget_env
+        .as_ref()
+        .and_then(|env| find_vaelget_binary(&env.path_entries, binary));
+
+    let Some(target_exe) = vget_exe
+        .or_else(|| shims::resolve_binary_for_cwd(project_root, project, &data_home, binary))
     else {
         eprintln!(
             "vh: managed tool `{binary}` not found for `{}`",
@@ -612,9 +632,22 @@ pub(crate) fn exec_shim_binary(binary: &str, args: &[OsString]) -> i32 {
     cmd.args(args);
     if let Some(loaded_proj) = &loaded {
         let mgr = ToolManager::new(&loaded_proj.discovered.root, Some(data_home.clone()));
-        let bins = mgr.activated_bin_dirs(&loaded_proj.project);
+        let mut bins: Vec<String> = vget_env.as_ref().map_or_default(|env| {
+            env.path_entries
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect()
+        });
+        for dir in mgr.activated_bin_dirs(&loaded_proj.project) {
+            if !bins.contains(&dir) {
+                bins.push(dir);
+            }
+        }
+        let vget_overrides = vget_env
+            .as_ref()
+            .map_or_default(|env| env.apply_to_env(&base_env, current_target_os()));
         let redactor = SecretRedactor::new();
-        if let Ok(resolved) = resolve_environment(
+        if let Ok(resolved) = resolve_environment_with_managed_env(
             &loaded_proj.project,
             &loaded_proj.discovered.root,
             std::env::consts::OS,
@@ -622,10 +655,11 @@ pub(crate) fn exec_shim_binary(binary: &str, args: &[OsString]) -> i32 {
             &[],
             &IndexMap::new(),
             &[],
-            &std::collections::BTreeMap::new(),
+            &BTreeMap::new(),
             &bins,
             &redactor,
             None,
+            &vget_overrides,
         ) {
             for (k, v) in resolved.values {
                 let final_v = if k.eq_ignore_ascii_case("PATH") {
@@ -650,6 +684,12 @@ pub(crate) fn exec_shim_binary(binary: &str, args: &[OsString]) -> i32 {
             126
         }
     }
+}
+
+fn find_vaelget_binary(path_entries: &[PathBuf], binary: &str) -> Option<PathBuf> {
+    path_entries
+        .iter()
+        .find_map(|dir| vaelhearth_tools::shims::find_bin_in_dir(dir, binary))
 }
 
 pub(crate) fn handle_runtime_cmd(

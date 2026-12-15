@@ -35,7 +35,7 @@ vaelhearth-runtime = { path = "crates/vaelhearth-runtime" }
 vaelhearth-tools = { path = "crates/vaelhearth-tools" }
 vaelhearth-vaults = { path = "crates/vaelhearth-vaults" }
 
-neotales-age = "=0.0.0-alpha.4"
+neotales-age = "0.1"
 neotales-args = "=0.0.0-alpha.1"
 neotales-dotenv = "=0.0.0-alpha.1"
 neotales-env = "=0.0.0-alpha.1"
@@ -48,10 +48,7 @@ neotales-ospm-lang-tools = { path = "submodules/rs-ospm/lang-tools", features = 
 neotales-ospm-linux = { path = "submodules/rs-ospm/linux", features = ["all-cli", "aur"] }
 neotales-ospm-unix = { path = "submodules/rs-ospm/unix", features = ["all"] }
 neotales-ospm-windows = { path = "submodules/rs-ospm/windows", features = ["chocolatey-cli", "installers-local", "scoop-cli", "winget-cli"] }
-neotales-vaults-core = { path = "submodules/rs-vaults/core" }
-neotales-vaults = { path = "submodules/rs-vaults/vaults" }
-neotales-vaults-age-json = { path = "submodules/rs-vaults/age-json" }
-neotales-vaults-age-sqlite = { path = "submodules/rs-vaults/age-sqlite" }
+neotales-vaults = { path = "submodules/rs-vaults", features = ["age-json", "age-sqlite"] }
 
 vaeljs-builtins = { version = "=0.0.0-alpha.7", features = ["ansi", "assert", "chars", "concurrency", "console", "db", "error", "fmt", "os", "path", "resilience", "results", "slices", "strings", "uuid"] }
 vaeljs-dbapi = { version = "=0.0.0-alpha.7", default-features = false, features = ["all-drivers"] }
@@ -77,6 +74,11 @@ tempfile = "3"
 thiserror = "2"
 toml = { version = "0.9", features = ["preserve_order"] }
 url = "2"
+vaelget-core = { git = "https://github.com/neotales/vaelget.git", branch = "prototypes" }
+vaelget-config = { git = "https://github.com/neotales/vaelget.git", branch = "prototypes" }
+vaelget-manifest = { git = "https://github.com/neotales/vaelget.git", branch = "prototypes" }
+vaelget-installer = { git = "https://github.com/neotales/vaelget.git", branch = "prototypes", default-features = false, features = ["vpkg"] }
+vaelget-state = { git = "https://github.com/neotales/vaelget.git", branch = "prototypes" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

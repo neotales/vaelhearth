@@ -184,6 +184,7 @@ pub type ToolScope = ToolTarget;
 pub enum ToolProvider {
     #[default]
     Default,
+    Vpkg,
     Aqua,
     Github,
     Gitlab,
@@ -233,6 +234,7 @@ impl ToolProvider {
     pub fn parse(raw: &str) -> Result<Self, Diagnostic> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "default" | "auto" | "os" => Ok(Self::Default),
+            "vpkg" => Ok(Self::Vpkg),
             "aqua" => Ok(Self::Aqua),
             "github" | "gh" => Ok(Self::Github),
             "gitlab" | "gl" => Ok(Self::Gitlab),
@@ -282,6 +284,7 @@ impl ToolProvider {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Default => "default",
+            Self::Vpkg => "vpkg",
             Self::Aqua => "aqua",
             Self::Github => "github",
             Self::Gitlab => "gitlab",
@@ -338,6 +341,7 @@ impl ToolProvider {
             Self::FreebsdPorts => Some(&["freebsd"]),
             Self::Brew => Some(&["macos", "linux"]),
             Self::Default
+            | Self::Vpkg
             | Self::Aqua
             | Self::Github
             | Self::Gitlab
@@ -378,7 +382,8 @@ impl ToolProvider {
     #[must_use]
     pub const fn default_target(self) -> ToolTarget {
         match self {
-            Self::Aqua
+            Self::Vpkg
+            | Self::Aqua
             | Self::Github
             | Self::Gitlab
             | Self::Archive
@@ -420,6 +425,7 @@ impl ToolProvider {
     pub const fn supported_targets(self) -> &'static [ToolTarget] {
         match self {
             Self::Default
+            | Self::Vpkg
             | Self::Aqua
             | Self::Github
             | Self::Gitlab
@@ -1248,6 +1254,24 @@ mod tests {
         assert!(ToolProvider::WinInstaller.is_supported_on_os("windows"));
         assert_eq!(ToolProvider::Flatpak.default_target(), ToolTarget::User);
         assert_eq!(ToolProvider::Dotnet.default_target(), ToolTarget::Project);
+        assert_eq!(ToolProvider::parse("vpkg").unwrap(), ToolProvider::Vpkg);
+        assert_eq!(ToolProvider::Vpkg.as_str(), "vpkg");
+        assert!(ToolProvider::Vpkg.is_supported_on_os("linux"));
+        assert!(ToolProvider::Vpkg.is_supported_on_os("macos"));
+        assert!(ToolProvider::Vpkg.is_supported_on_os("windows"));
+        assert_eq!(ToolProvider::Vpkg.default_target(), ToolTarget::Project);
+        assert_eq!(
+            ToolProvider::Vpkg
+                .resolve_target(Some(ToolTarget::User))
+                .unwrap(),
+            ToolTarget::User
+        );
+        assert_eq!(
+            ToolProvider::Vpkg
+                .resolve_target(Some(ToolTarget::Host))
+                .unwrap(),
+            ToolTarget::Host
+        );
         assert_eq!(
             ToolProvider::FreebsdPorts.default_target(),
             ToolTarget::Host

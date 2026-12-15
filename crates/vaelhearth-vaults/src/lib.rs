@@ -9,10 +9,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use neotales_age::AgeIdentity;
+use neotales_vaults::age_json::{AgeJsonDriver, Config as AgeJsonConfig};
+use neotales_vaults::age_sqlite::{AgeSqliteDriver, Config as AgeSqliteConfig};
+use neotales_vaults::core::{Error as VaultError, ErrorKind, RemoveOptions, SecretValue, VaultUri};
 use neotales_vaults::{Registry, Resource};
-use neotales_vaults_age_json::{AgeJsonDriver, Config as AgeJsonConfig};
-use neotales_vaults_age_sqlite::{AgeSqliteDriver, Config as AgeSqliteConfig};
-use neotales_vaults_core::{Error as VaultError, ErrorKind, RemoveOptions, SecretValue, VaultUri};
 use serde::Serialize;
 use vael_mod_vaults::VaultHostBridge;
 use vaelhearth_core::{Diagnostic, DiagnosticCategory, Project, VaultDeclaration};
@@ -57,12 +57,12 @@ impl VaultManager {
             let resolved_path = match driver_key.as_str() {
                 "age-json" | "age_json" => {
                     let (path, recipients, identities) = resolve_age_config(project_root, decl)?;
-                    let driver = AgeJsonDriver::new(AgeJsonConfig {
-                        vault: decl.name.clone(),
-                        path: path.clone(),
+                    let driver = AgeJsonDriver::new(AgeJsonConfig::new(
+                        decl.name.clone(),
+                        path.clone(),
                         recipients,
                         identities,
-                    })
+                    ))
                     .map_err(|e| map_vault_err(&decl.name, &e))?;
                     registry
                         .register_driver(&decl.name, Arc::new(driver))
@@ -71,12 +71,12 @@ impl VaultManager {
                 }
                 "age-sqlite" | "age_sqlite" | "sqlite" => {
                     let (path, recipients, identities) = resolve_age_config(project_root, decl)?;
-                    let driver = AgeSqliteDriver::new(AgeSqliteConfig {
-                        vault: decl.name.clone(),
-                        path: path.clone(),
+                    let driver = AgeSqliteDriver::new(AgeSqliteConfig::new(
+                        decl.name.clone(),
+                        path.clone(),
                         recipients,
                         identities,
-                    })
+                    ))
                     .map_err(|e| map_vault_err(&decl.name, &e))?;
                     registry
                         .register_driver(&decl.name, Arc::new(driver))
@@ -521,7 +521,7 @@ fn extract_and_redact(
             redactor.register(&val);
             Ok(val)
         }
-        Resource::Certificate(_) | Resource::Key(_) => Err(Diagnostic::new(
+        _ => Err(Diagnostic::new(
             DiagnosticCategory::Validation,
             "VH357",
             format!("vault resource {label:?} is not a secret value"),
@@ -540,15 +540,13 @@ fn decode_secret_utf8(bytes: &[u8], label: &str) -> Result<String, Diagnostic> {
 }
 
 fn map_vault_err(context: &str, err: &VaultError) -> Diagnostic {
-    let (cat, code) = match err.kind {
+    let (cat, code) = match err.kind() {
         ErrorKind::InvalidInput => (DiagnosticCategory::Validation, "VH350"),
         ErrorKind::NotFound => (DiagnosticCategory::NotFound, "VH404"),
         ErrorKind::Authentication | ErrorKind::PermissionDenied => {
             (DiagnosticCategory::Trust, "VH504")
         }
-        ErrorKind::Unsupported | ErrorKind::Transient | ErrorKind::Provider => {
-            (DiagnosticCategory::Runtime, "VH650")
-        }
+        _ => (DiagnosticCategory::Runtime, "VH650"),
     };
     Diagnostic::new(cat, code, format!("vault {context}: {err}"))
 }

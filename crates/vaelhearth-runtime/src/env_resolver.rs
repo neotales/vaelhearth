@@ -49,7 +49,7 @@ pub const fn current_platform() -> Platform {
 ///
 /// Returns diagnostics if a required dotenv file is missing/invalid, expansion fails,
 /// or a secret URI cannot be resolved.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 pub fn resolve_environment(
     project: &Project,
     project_root: &Path,
@@ -63,27 +63,127 @@ pub fn resolve_environment(
     redactor: &SecretRedactor,
     secret_resolver: Option<SecretResolverFn<'_>>,
 ) -> Result<ResolvedEnvironment, Diagnostic> {
+    resolve_environment_with_managed_env(
+        project,
+        project_root,
+        host_os,
+        context,
+        extra_dotenvs,
+        extra_env,
+        cli_dotenvs,
+        cli_overrides,
+        tool_bin_dirs,
+        redactor,
+        secret_resolver,
+        &BTreeMap::new(),
+    )
+}
+
+/// Resolves the project environment with an explicit Vaelget managed environment layer
+/// inserted strictly after the host process environment and before project `dotenv` / `[env]`:
+/// 1. Parent process environment (UTF-8 keys)
+/// 2. Active Vaelget package `env_ops` (non-`PATH`)
+/// 3. Project `dotenv` files matching `(os, context)`
+/// 4. Project `env` declarations (with `neotales_env::expand_with` and optional `nv://` resolution)
+/// 5. Project `path` operations matching `(os, context)`
+/// 6. Tool / Vaelget bin directories prepended to `PATH`
+/// 7. Task/job-level `dotenv` & `env`
+/// 8. CLI `--dotenv` files & `--env KEY=VALUE` overrides (highest priority)
+///
+/// # Errors
+///
+/// Returns diagnostics if a required dotenv file is missing/invalid, expansion fails,
+/// or a secret URI cannot be resolved.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub fn resolve_environment_with_managed_env(
+    project: &Project,
+    project_root: &Path,
+    host_os: &str,
+    context: &str,
+    extra_dotenvs: &[DotenvImport],
+    extra_env: &IndexMap<String, String>,
+    cli_dotenvs: &[String],
+    cli_overrides: &BTreeMap<String, String>,
+    tool_bin_dirs: &[String],
+    redactor: &SecretRedactor,
+    secret_resolver: Option<SecretResolverFn<'_>>,
+    managed_env_overrides: &BTreeMap<String, String>,
+) -> Result<ResolvedEnvironment, Diagnostic> {
+    let host_env: Vec<(String, String)> = std::env::vars().collect();
+    resolve_environment_with_host_and_platform(
+        project,
+        project_root,
+        host_os,
+        context,
+        extra_dotenvs,
+        extra_env,
+        cli_dotenvs,
+        cli_overrides,
+        tool_bin_dirs,
+        redactor,
+        secret_resolver,
+        managed_env_overrides,
+        &host_env,
+        current_platform(),
+    )
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn resolve_environment_with_host_and_platform(
+    project: &Project,
+    project_root: &Path,
+    host_os: &str,
+    context: &str,
+    extra_dotenvs: &[DotenvImport],
+    extra_env: &IndexMap<String, String>,
+    cli_dotenvs: &[String],
+    cli_overrides: &BTreeMap<String, String>,
+    tool_bin_dirs: &[String],
+    redactor: &SecretRedactor,
+    secret_resolver: Option<SecretResolverFn<'_>>,
+    managed_env_overrides: &BTreeMap<String, String>,
+    host_env: &[(String, String)],
+    platform: Platform,
+) -> Result<ResolvedEnvironment, Diagnostic> {
     let mut values: IndexMap<String, String> = IndexMap::new();
     let mut entries: IndexMap<String, ResolvedEnvEntry> = IndexMap::new();
-    let platform = current_platform();
+    let case_insensitive = platform == Platform::Windows;
 
     // 1. Parent process environment
-    for (raw_k, v) in std::env::vars() {
-        let k = normalize_key(&raw_k);
-        let secret = should_redact_key(&k);
+    for (raw_k, v) in host_env {
+        let secret = should_redact_key(raw_k);
         if secret {
-            redactor.register(&v);
+            redactor.register(v);
         }
-        entries.insert(
-            k.clone(),
-            ResolvedEnvEntry {
-                key: k.clone(),
-                value: v.clone(),
-                source: SourceSpan::new("<process>", 0, 0),
-                secret,
-            },
+        insert_resolved_var(
+            &mut values,
+            &mut entries,
+            raw_k,
+            v.clone(),
+            SourceSpan::new("<process>", 0, 0),
+            secret,
+            case_insensitive,
         );
-        values.insert(k, v);
+    }
+
+    // 1.5. Active Vaelget package env_ops (non-PATH)
+    for (raw_k, v) in managed_env_overrides {
+        if raw_k.eq_ignore_ascii_case("PATH") {
+            continue;
+        }
+        let secret = should_redact_key(raw_k);
+        if secret {
+            redactor.register(v);
+        }
+        insert_resolved_var(
+            &mut values,
+            &mut entries,
+            raw_k,
+            v.clone(),
+            SourceSpan::new("<vaelget>", 0, 0),
+            secret,
+            case_insensitive,
+        );
     }
 
     // 2. Project dotenv imports
@@ -91,13 +191,19 @@ pub fn resolve_environment(
         if !import.filter.matches(host_os, context) {
             continue;
         }
-        apply_dotenv_file(project_root, import, &mut values, &mut entries, redactor)?;
+        apply_dotenv_file(
+            project_root,
+            import,
+            &mut values,
+            &mut entries,
+            redactor,
+            case_insensitive,
+        )?;
     }
 
     // 3. Project env declarations
     for entry in &project.environment {
-        let key = normalize_key(&entry.key);
-        let mut is_secret = entry.secret || should_redact_key(&key);
+        let mut is_secret = entry.secret || should_redact_key(&entry.key);
         let raw_val = if entry.value.starts_with("nv://") {
             is_secret = true;
             if let Some(resolver) = secret_resolver {
@@ -108,20 +214,19 @@ pub fn resolve_environment(
         } else {
             entry.value.clone()
         };
-        let expanded = expand_value(&raw_val, &values, &entry.source)?;
+        let expanded = expand_value(&raw_val, &values, &entry.source, case_insensitive)?;
         if is_secret {
             redactor.register(&expanded);
         }
-        entries.insert(
-            key.clone(),
-            ResolvedEnvEntry {
-                key: key.clone(),
-                value: expanded.clone(),
-                source: entry.source.clone(),
-                secret: is_secret,
-            },
+        insert_resolved_var(
+            &mut values,
+            &mut entries,
+            &entry.key,
+            expanded,
+            entry.source.clone(),
+            is_secret,
+            case_insensitive,
         );
-        values.insert(key, expanded);
     }
 
     // 4. Project PATH operations
@@ -153,11 +258,17 @@ pub fn resolve_environment(
         if !import.filter.matches(host_os, context) {
             continue;
         }
-        apply_dotenv_file(project_root, import, &mut values, &mut entries, redactor)?;
+        apply_dotenv_file(
+            project_root,
+            import,
+            &mut values,
+            &mut entries,
+            redactor,
+            case_insensitive,
+        )?;
     }
     for (raw_k, raw) in extra_env {
-        let k = normalize_key(raw_k);
-        let mut is_secret = should_redact_key(&k);
+        let mut is_secret = should_redact_key(raw_k);
         let raw_val = if raw.starts_with("nv://") {
             is_secret = true;
             if let Some(resolver) = secret_resolver {
@@ -169,20 +280,19 @@ pub fn resolve_environment(
             raw.clone()
         };
         let span = SourceSpan::new("<task>", 0, 0);
-        let expanded = expand_value(&raw_val, &values, &span)?;
+        let expanded = expand_value(&raw_val, &values, &span, case_insensitive)?;
         if is_secret {
             redactor.register(&expanded);
         }
-        entries.insert(
-            k.clone(),
-            ResolvedEnvEntry {
-                key: k.clone(),
-                value: expanded.clone(),
-                source: span,
-                secret: is_secret,
-            },
+        insert_resolved_var(
+            &mut values,
+            &mut entries,
+            raw_k,
+            expanded,
+            span,
+            is_secret,
+            case_insensitive,
         );
-        values.insert(k, expanded);
     }
 
     // 7. CLI --dotenv & --env overrides (highest precedence)
@@ -193,26 +303,31 @@ pub fn resolve_environment(
             filter: vaelhearth_core::EntryFilter::always(),
             source: SourceSpan::new("<cli:--dotenv>", 0, 0),
         };
-        apply_dotenv_file(project_root, &import, &mut values, &mut entries, redactor)?;
+        apply_dotenv_file(
+            project_root,
+            &import,
+            &mut values,
+            &mut entries,
+            redactor,
+            case_insensitive,
+        )?;
     }
     for (raw_k, raw) in cli_overrides {
-        let k = normalize_key(raw_k);
         let span = SourceSpan::new("<cli:--env>", 0, 0);
-        let expanded = expand_value(raw, &values, &span)?;
-        let secret = should_redact_key(&k);
+        let expanded = expand_value(raw, &values, &span, case_insensitive)?;
+        let secret = should_redact_key(raw_k);
         if secret {
             redactor.register(&expanded);
         }
-        entries.insert(
-            k.clone(),
-            ResolvedEnvEntry {
-                key: k.clone(),
-                value: expanded.clone(),
-                source: span,
-                secret,
-            },
+        insert_resolved_var(
+            &mut values,
+            &mut entries,
+            raw_k,
+            expanded,
+            span,
+            secret,
+            case_insensitive,
         );
-        values.insert(k, expanded);
     }
 
     Ok(ResolvedEnvironment { values, entries })
@@ -224,6 +339,7 @@ fn apply_dotenv_file(
     values: &mut IndexMap<String, String>,
     entries: &mut IndexMap<String, ResolvedEnvEntry>,
     redactor: &SecretRedactor,
+    case_insensitive: bool,
 ) -> Result<(), Diagnostic> {
     let target = if Path::new(&import.path).is_absolute() {
         std::path::PathBuf::from(&import.path)
@@ -260,31 +376,77 @@ fn apply_dotenv_file(
     }
     let file_display = target.display().to_string();
     for assignment in doc.assignments() {
-        let key = normalize_key(&assignment.key);
-        let secret = should_redact_key(&key);
+        let secret = should_redact_key(&assignment.key);
         if secret {
             redactor.register(&assignment.value);
         }
-        entries.insert(
-            key.clone(),
-            ResolvedEnvEntry {
-                key: key.clone(),
-                value: assignment.value.clone(),
-                source: SourceSpan::new(file_display.clone(), assignment.span.line, 1),
-                secret,
-            },
+        insert_resolved_var(
+            values,
+            entries,
+            &assignment.key,
+            assignment.value.clone(),
+            SourceSpan::new(file_display.clone(), assignment.span.line, 1),
+            secret,
+            case_insensitive,
         );
-        values.insert(key, assignment.value.clone());
     }
     Ok(())
+}
+
+fn lookup_value<'a>(
+    values: &'a IndexMap<String, String>,
+    key: &str,
+    case_insensitive: bool,
+) -> Option<&'a str> {
+    if let Some(val) = values.get(key) {
+        return Some(val.as_str());
+    }
+    if case_insensitive {
+        return values
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.as_str());
+    }
+    None
+}
+
+fn insert_resolved_var(
+    values: &mut IndexMap<String, String>,
+    entries: &mut IndexMap<String, ResolvedEnvEntry>,
+    raw_key: &str,
+    value: String,
+    source: SourceSpan,
+    secret: bool,
+    case_insensitive: bool,
+) {
+    let mut key = normalize_key(raw_key, case_insensitive);
+    if case_insensitive
+        && let Some(existing_key) = values
+            .keys()
+            .find(|existing| existing.eq_ignore_ascii_case(&key))
+            .cloned()
+    {
+        key = existing_key;
+    }
+    entries.insert(
+        key.clone(),
+        ResolvedEnvEntry {
+            key: key.clone(),
+            value: value.clone(),
+            source,
+            secret,
+        },
+    );
+    values.insert(key, value);
 }
 
 fn expand_value(
     raw: &str,
     env: &IndexMap<String, String>,
     span: &SourceSpan,
+    case_insensitive: bool,
 ) -> Result<String, Diagnostic> {
-    expand_with(raw, |key| env.get(key).map(String::as_str)).map_err(|err| {
+    expand_with(raw, |key| lookup_value(env, key, case_insensitive)).map_err(|err| {
         Diagnostic::new(
             DiagnosticCategory::Validation,
             "VH122",
@@ -294,8 +456,8 @@ fn expand_value(
     })
 }
 
-fn normalize_key(key: &str) -> String {
-    if cfg!(windows) && key.eq_ignore_ascii_case("PATH") {
+fn normalize_key(key: &str, case_insensitive: bool) -> String {
+    if case_insensitive && key.eq_ignore_ascii_case("PATH") {
         "PATH".to_owned()
     } else {
         key.to_owned()
@@ -352,7 +514,7 @@ fn apply_path_op(
     let span = match op {
         PathOperation::Prepend { source, .. } | PathOperation::Append { source, .. } => source,
     };
-    let expanded = expand_value(raw_segment, values, span)?;
+    let expanded = expand_value(raw_segment, values, span, platform == Platform::Windows)?;
     let resolved_path = if Path::new(&expanded).is_absolute() {
         expanded
     } else {
@@ -415,6 +577,152 @@ mod tests {
         assert_eq!(
             values.get("PATH").map(String::as_str),
             Some(expected.as_str())
+        );
+    }
+
+    #[test]
+    fn resolve_environment_with_managed_env_respects_precedence() {
+        let dir = tempfile::tempdir().unwrap();
+        let dotenv_path = dir.path().join(".env");
+        std::fs::write(&dotenv_path, "DOTENV_WINS=from_dotenv\n").unwrap();
+
+        let project = Project {
+            dotenv: vec![DotenvImport {
+                path: ".env".to_owned(),
+                required: true,
+                filter: vaelhearth_core::EntryFilter::always(),
+                source: SourceSpan::new("vaelenv.yaml", 1, 1),
+            }],
+            environment: vec![
+                vaelhearth_core::EnvironmentEntry {
+                    key: "OVERRIDE_ME".to_owned(),
+                    value: "from_project".to_owned(),
+                    source: SourceSpan::new("vaelenv.yaml", 2, 1),
+                    secret: false,
+                },
+                vaelhearth_core::EnvironmentEntry {
+                    key: "EXPANDED".to_owned(),
+                    value: "$MANAGED_TOOL/bin".to_owned(),
+                    source: SourceSpan::new("vaelenv.yaml", 3, 1),
+                    secret: false,
+                },
+            ],
+            ..Project::default()
+        };
+
+        let managed = BTreeMap::from([
+            ("MANAGED_TOOL".to_owned(), "/opt/vpkg/tool".to_owned()),
+            ("OVERRIDE_ME".to_owned(), "from_vaelget".to_owned()),
+            ("DOTENV_WINS".to_owned(), "from_vaelget".to_owned()),
+            ("PATH".to_owned(), "/should/be/ignored".to_owned()),
+        ]);
+
+        let redactor = SecretRedactor::new();
+        let resolved = resolve_environment_with_managed_env(
+            &project,
+            dir.path(),
+            std::env::consts::OS,
+            "default",
+            &[],
+            &IndexMap::new(),
+            &[],
+            &BTreeMap::new(),
+            &["/opt/vpkg/tool/bin".to_owned()],
+            &redactor,
+            None,
+            &managed,
+        )
+        .unwrap();
+
+        assert_eq!(
+            resolved.values.get("MANAGED_TOOL").map(String::as_str),
+            Some("/opt/vpkg/tool")
+        );
+        assert_eq!(
+            resolved.values.get("OVERRIDE_ME").map(String::as_str),
+            Some("from_project")
+        );
+        assert_eq!(
+            resolved.values.get("DOTENV_WINS").map(String::as_str),
+            Some("from_dotenv")
+        );
+        assert_eq!(
+            resolved.values.get("EXPANDED").map(String::as_str),
+            Some("/opt/vpkg/tool/bin")
+        );
+        assert!(
+            resolved
+                .values
+                .get("PATH")
+                .is_some_and(|p| p.starts_with("/opt/vpkg/tool/bin"))
+        );
+    }
+
+    #[test]
+    fn windows_case_insensitive_precedence_and_expansion_without_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project {
+            environment: vec![
+                vaelhearth_core::EnvironmentEntry {
+                    key: "JAVA_HOME".to_owned(),
+                    value: r"C:\proj\jdk".to_owned(),
+                    source: SourceSpan::new("vaelenv.yaml", 1, 1),
+                    secret: false,
+                },
+                vaelhearth_core::EnvironmentEntry {
+                    key: "DERIVED_JAVA".to_owned(),
+                    value: "$JAVA_HOME/bin".to_owned(),
+                    source: SourceSpan::new("vaelenv.yaml", 2, 1),
+                    secret: false,
+                },
+                vaelhearth_core::EnvironmentEntry {
+                    key: "FROM_HOST_MIXED".to_owned(),
+                    value: "$MIXED_VAR/sub".to_owned(),
+                    source: SourceSpan::new("vaelenv.yaml", 3, 1),
+                    secret: false,
+                },
+            ],
+            ..Project::default()
+        };
+
+        let host_env = vec![
+            ("Java_Home".to_owned(), r"C:\host\java".to_owned()),
+            ("Mixed_Var".to_owned(), r"C:\host\mixed".to_owned()),
+        ];
+        let managed = BTreeMap::from([("Java_Home".to_owned(), r"C:\vpkg\jdk".to_owned())]);
+
+        let redactor = SecretRedactor::new();
+        let resolved = resolve_environment_with_host_and_platform(
+            &project,
+            dir.path(),
+            "windows",
+            "default",
+            &[],
+            &IndexMap::new(),
+            &[],
+            &BTreeMap::new(),
+            &[],
+            &redactor,
+            None,
+            &managed,
+            &host_env,
+            Platform::Windows,
+        )
+        .unwrap();
+
+        assert_eq!(
+            resolved.values.get("Java_Home").map(String::as_str),
+            Some(r"C:\proj\jdk")
+        );
+        assert!(!resolved.values.contains_key("JAVA_HOME"));
+        assert!(!resolved.entries.contains_key("JAVA_HOME"));
+        assert_eq!(
+            resolved.values.get("DERIVED_JAVA").map(String::as_str),
+            Some(r"C:\proj\jdk/bin")
+        );
+        assert_eq!(
+            resolved.values.get("FROM_HOST_MIXED").map(String::as_str),
+            Some(r"C:\host\mixed/sub")
         );
     }
 }
