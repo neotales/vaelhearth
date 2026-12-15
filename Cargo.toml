@@ -77,7 +77,7 @@ url = "2"
 vaelget-core = { git = "https://github.com/neotales/vaelget.git", branch = "prototypes" }
 vaelget-config = { git = "https://github.com/neotales/vaelget.git", branch = "prototypes" }
 vaelget-manifest = { git = "https://github.com/neotales/vaelget.git", branch = "prototypes" }
-vaelget-installer = { git = "https://github.com/neotales/vaelget.git", branch = "prototypes", default-features = false, features = ["vpkg"] }
+vaelget-env = { git = "https://github.com/neotales/vaelget.git", branch = "prototypes" }
 vaelget-state = { git = "https://github.com/neotales/vaelget.git", branch = "prototypes" }
 
 [workspace.lints.rust]

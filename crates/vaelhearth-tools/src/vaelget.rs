@@ -6,10 +6,9 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use vaelget_config::{PlatformEnvBases, PlatformRoots, project_storage_key};
+use vaelget_config::{PlatformEnvBases, PlatformRoots};
 use vaelget_core::{CoreError, InstallScope, PackageId, TargetOs};
-use vaelget_installer::safety::verify_no_symlinks_from_anchor;
-use vaelget_installer::{ResolvedEnv, resolve_project_env_with_env};
+use vaelget_env::{ResolvedEnv, resolve_project_env_with_env, verify_no_symlinks_from_anchor};
 use vaelhearth_core::{Diagnostic, DiagnosticCategory};
 
 /// Returns the compiled [`TargetOs`] matching the active host platform.
@@ -80,12 +79,14 @@ fn open_project_state_db(
             .join(project_root)
     };
 
-    let key = project_storage_key(&abs_root)
-        .map_err(|err| map_core_error(DiagnosticCategory::Tool, "VH650", &err))?;
-    let db_path = vael_data_home
-        .join("projects")
-        .join(&key)
-        .join("state.sqlite");
+    let db_path = PlatformRoots::vaelget_state_db_path_with_project(
+        InstallScope::Project,
+        os,
+        &bases,
+        None,
+        Some(&abs_root),
+    )
+    .map_err(|err| map_core_error(DiagnosticCategory::Tool, "VH650", &err))?;
 
     verify_no_symlinks_from_anchor(&vael_data_home, &db_path)
         .map_err(|err| map_core_error(DiagnosticCategory::Trust, "VH504", &err))?;
@@ -280,6 +281,7 @@ fn platform_env_bases_from_map(base_env: &BTreeMap<String, String>) -> PlatformE
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vaelget_config::project_storage_key;
 
     struct TestVersionSpec<'a> {
         id: &'a str,

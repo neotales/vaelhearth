@@ -37,7 +37,7 @@ serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 vaelget-core.workspace = true
-vaelget-installer.workspace = true
+vaelget-env.workspace = true
 
 [dev-dependencies]
 flate2 = "1"

@@ -4936,7 +4936,7 @@ dependencies = [
 [[package]]
 name = "vaelget-config"
 version = "0.1.0"
-source = "git+https://github.com/neotales/vaelget.git?branch=prototypes#567d2d7593dce2ef4e9535d6ff45d06fbc0882b7"
+source = "git+https://github.com/neotales/vaelget.git?branch=prototypes#9d8486d76c41c4805cdecd7e47dd0fe7f94201b4"
 dependencies = [
  "serde",
  "serde_yaml_ng",
@@ -4947,7 +4947,7 @@ dependencies = [
 [[package]]
 name = "vaelget-core"
 version = "0.1.0"
-source = "git+https://github.com/neotales/vaelget.git?branch=prototypes#567d2d7593dce2ef4e9535d6ff45d06fbc0882b7"
+source = "git+https://github.com/neotales/vaelget.git?branch=prototypes#9d8486d76c41c4805cdecd7e47dd0fe7f94201b4"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -4958,34 +4958,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "vaelget-installer"
+name = "vaelget-env"
 version = "0.1.0"
-source = "git+https://github.com/neotales/vaelget.git?branch=prototypes#567d2d7593dce2ef4e9535d6ff45d06fbc0882b7"
+source = "git+https://github.com/neotales/vaelget.git?branch=prototypes#9d8486d76c41c4805cdecd7e47dd0fe7f94201b4"
 dependencies = [
- "flate2",
- "neotales-exec 0.1.2",
  "rustix",
- "semver",
  "serde",
  "serde_json",
- "sha2",
- "tar",
- "tempfile",
  "vaelget-config",
  "vaelget-core",
- "vaelget-manifest",
- "vaelget-vpkg",
- "winapi-util",
- "winreg",
- "xz2",
- "zip",
- "zstd",
 ]
 
 [[package]]
 name = "vaelget-manifest"
 version = "0.1.0"
-source = "git+https://github.com/neotales/vaelget.git?branch=prototypes#567d2d7593dce2ef4e9535d6ff45d06fbc0882b7"
+source = "git+https://github.com/neotales/vaelget.git?branch=prototypes#9d8486d76c41c4805cdecd7e47dd0fe7f94201b4"
 dependencies = [
  "semver",
  "serde",
@@ -4998,25 +4985,12 @@ dependencies = [
 [[package]]
 name = "vaelget-state"
 version = "0.1.0"
-source = "git+https://github.com/neotales/vaelget.git?branch=prototypes#567d2d7593dce2ef4e9535d6ff45d06fbc0882b7"
+source = "git+https://github.com/neotales/vaelget.git?branch=prototypes#9d8486d76c41c4805cdecd7e47dd0fe7f94201b4"
 dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
  "vaelget-core",
-]
-
-[[package]]
-name = "vaelget-vpkg"
-version = "0.1.0"
-source = "git+https://github.com/neotales/vaelget.git?branch=prototypes#567d2d7593dce2ef4e9535d6ff45d06fbc0882b7"
-dependencies = [
- "serde",
- "serde_json",
- "tar",
- "vaelget-core",
- "vaelget-manifest",
- "zstd",
 ]
 
 [[package]]
@@ -5135,8 +5109,7 @@ dependencies = [
  "vael-mod-ospm",
  "vaelget-config",
  "vaelget-core",
- "vaelget-installer",
- "vaelget-manifest",
+ "vaelget-env",
  "vaelget-state",
  "vaelhearth-core",
  "vaelhearth-policy",
@@ -5323,7 +5296,7 @@ dependencies = [
  "vael-mod-tasks",
  "vaelget-config",
  "vaelget-core",
- "vaelget-installer",
+ "vaelget-env",
  "vaelget-state",
  "vaelhearth-config",
  "vaelhearth-core",
@@ -5761,16 +5734,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 
 [[package]]
-name = "winreg"
-version = "0.56.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d6f32a0ff4a9f6f01231eb2059cc85479330739333e0e58cadf03b6af2cca10"
-dependencies = [
- "cfg-if",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "wit-bindgen"
 version = "0.57.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6018,7 +5981,6 @@ dependencies = [
  "typed-path",
  "windows-sys 0.61.2",
  "zeroize",
- "zopfli",
 ]
 
 [[package]]
@@ -6032,18 +5994,6 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
-
-[[package]]
-name = "zopfli"
-version = "0.8.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aaf7fc5d30c28483d93805c4a5e12b05bbb52407fa67c5f8bd552374cd01fb11"
-dependencies = [
- "bumpalo",
- "crc32fast",
- "log",
- "simd-adler32",
-]
 
 [[package]]
 name = "zstd"
