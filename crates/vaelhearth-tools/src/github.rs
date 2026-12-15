@@ -792,6 +792,7 @@ fn ensure_executable(path: &Path) -> Result<(), Diagnostic> {
         .map_err(|e| Diagnostic::new(DiagnosticCategory::Tool, "VH649", e.to_string()))
 }
 
+#[allow(clippy::unnecessary_wraps)]
 #[cfg(not(unix))]
 fn ensure_executable(_path: &Path) -> Result<(), Diagnostic> {
     Ok(())

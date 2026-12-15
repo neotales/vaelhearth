@@ -1046,6 +1046,20 @@ tasks:
     assert!(String::from_utf8_lossy(&yh.stdout).contains("Short YAML desc"));
 }
 
+/// Parse a `<start>,<end>` timestamp pair written by a parallel e2e job.
+fn parse_parallel_window(dir: &std::path::Path, name: &str) -> (i64, i64) {
+    let content = std::fs::read_to_string(dir.join(name)).unwrap();
+    let mut parts = content.trim().split(',');
+    let parse = |label: &str, value: Option<&str>| -> i64 {
+        value
+            .unwrap_or_default()
+            .trim()
+            .parse()
+            .unwrap_or_else(|_| panic!("invalid {label} timestamp in {name}: {content:?}"))
+    };
+    (parse("start", parts.next()), parse("end", parts.next()))
+}
+
 #[test]
 fn e2e_parallel_matrix_and_fail_fast() {
     let dir = tempfile::tempdir().unwrap();
@@ -1062,16 +1076,16 @@ jobs:
         run: |
           import { sleep } from "vael:concurrency";
           import { writeTextFile } from "vael:fs";
-          await sleep(250);
-          writeTextFile("a.txt", "a\n");
+          const start = Date.now(); await sleep(300);
+          writeTextFile("a.txt", "a\n"); writeTextFile("a.time", `${start},${Date.now()}\n`);
   b:
     steps:
       - use: vaeljs
         run: |
           import { sleep } from "vael:concurrency";
           import { writeTextFile } from "vael:fs";
-          await sleep(250);
-          writeTextFile("b.txt", "b\n");
+          const start = Date.now(); await sleep(300);
+          writeTextFile("b.txt", "b\n"); writeTextFile("b.time", `${start},${Date.now()}\n`);
   m:
     strategy:
       max-parallel: 2
@@ -1120,16 +1134,19 @@ jobs:
     )
     .unwrap();
 
-    // Parallel execution: 2x0.25s + 3x0.20s across max 4 workers completes well under sequential ~1.1s.
-    let started = Instant::now();
+    // Parallel execution: prove `a` and `b` overlapped in time via the
+    // timestamps they recorded around their sleeps. This is deterministic
+    // regardless of wall-clock contention on the CI runner (a pure
+    // `< 950ms` elapsed assertion flaked on contended macos-15-intel).
     assert_ok(
         &run_vh(root, &["job", "run", "-j", "4", "join"], &[]),
         "parallel diamond+matrix join",
     );
-    let elapsed = started.elapsed();
+    let (a_start, a_end) = parse_parallel_window(root, "a.time");
+    let (b_start, b_end) = parse_parallel_window(root, "b.time");
     assert!(
-        elapsed.as_millis() < 950,
-        "expected parallel execution, took {elapsed:?}"
+        a_start < b_end && b_start < a_end,
+        "expected a and b to overlap in time, got a=[{a_start},{a_end}] b=[{b_start},{b_end}]"
     );
     let joined = std::fs::read_to_string(root.join("joined.txt")).unwrap();
     assert!(joined.contains("x:x") && joined.contains("y:y") && joined.contains("z:z"));

@@ -39,8 +39,9 @@ tasks:
         'PubkeyAuthentication yes' \
         'Subsystem sftp internal-sftp' \
         'AllowUsers tester' > sshd_config
-      chmod 600 ssh_host_ed25519_key client_ed25519 authorized_keys
-      chmod 644 known_hosts sshd_config ssh_host_ed25519_key.pub client_ed25519.pub
+      chmod 755 .
+      chmod 600 ssh_host_ed25519_key client_ed25519
+      chmod 644 authorized_keys known_hosts sshd_config ssh_host_ed25519_key.pub client_ed25519.pub
   docker_up:
     use: bash
     run: |
@@ -249,8 +250,9 @@ ssh-keygen -t ed25519 -N "" -f client_ed25519 -q
 cp client_ed25519.pub authorized_keys
 awk -v p="$VH_SSH_PORT" '{print "[127.0.0.1]:" p " " $1 " " $2}' ssh_host_ed25519_key.pub > known_hosts
 printf '%s\\n' 'Port 22' 'ListenAddress 0.0.0.0' 'HostKey /etc/ssh-e2e/ssh_host_ed25519_key' 'AuthorizedKeysFile /etc/ssh-e2e/authorized_keys' 'StrictModes no' 'PasswordAuthentication no' 'PubkeyAuthentication yes' 'Subsystem sftp internal-sftp' 'AllowUsers tester' > sshd_config
-chmod 600 ssh_host_ed25519_key client_ed25519 authorized_keys
-chmod 644 known_hosts sshd_config ssh_host_ed25519_key.pub client_ed25519.pub`,
+chmod 755 .
+chmod 600 ssh_host_ed25519_key client_ed25519
+chmod 644 authorized_keys known_hosts sshd_config ssh_host_ed25519_key.pub client_ed25519.pub`,
 });
 
 task("docker_up", {
