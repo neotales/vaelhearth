@@ -559,7 +559,7 @@ mod tests {
 import { defineConfig } from "vael:hearth";
 export default defineConfig({
   packages: {
-    ripgrep: "14.1.0",
+    "neotales/ripgrep": "14.1.0",
     "brew:jq": "*",
     "apt:curl": "latest",
   },
@@ -593,7 +593,7 @@ export default defineConfig({
             &default_export_path,
             r#"
 export default {
-  packages: ["ripgrep@14.1.0", { id: "scoop-tool", provider: "scoop", package: "bat" }],
+  packages: ["neotales/ripgrep@14.1.0", { id: "neotales/scoop-tool", provider: "scoop", package: "bat" }],
 };
 "#,
         )
@@ -608,7 +608,7 @@ export default {
             r#"
 import { defineConfig } from "vael:hearth";
 export default defineConfig({
-  packages: ["ripgrep"],
+  packages: ["neotales/ripgrep"],
   tools: ["jq"],
 });
 "#,
@@ -623,7 +623,7 @@ export default defineConfig({
             r#"
 import { defineConfig } from "vael:hearth";
 export default defineConfig({
-  packages: [{ id: "curl", provider: "apt", scope: "project" }],
+  packages: [{ id: "neotales/curl", provider: "apt", scope: "project" }],
 });
 "#,
         )

@@ -305,10 +305,12 @@ mod tests {
         let mut store = vaelget_state::StateStore::open(&db_path).unwrap();
 
         for ver in versions {
+            let package_id = PackageId::new(ver.id).unwrap();
             let install_dir = vael_data_home
                 .join("installs")
                 .join("vpkg")
-                .join(ver.id)
+                .join(package_id.scope())
+                .join(package_id.name())
                 .join(ver.version);
             let bin_dir = install_dir.join("bin");
             let app_bin_dir = install_dir.join("app").join("bin");
@@ -317,7 +319,7 @@ mod tests {
             std::fs::create_dir_all(&app_bin_dir).unwrap();
             std::fs::create_dir_all(&env_dir).unwrap();
             std::fs::write(
-                env_dir.join(format!("vaelget-{}.json", ver.id)),
+                env_dir.join(format!("vaelget-{}.json", package_id.file_slug())),
                 serde_json::to_vec_pretty(&ver.env_records).unwrap(),
             )
             .unwrap();
@@ -364,7 +366,7 @@ mod tests {
         let inactive_dir_env = serde_json::json!([
             { "key": "SHOULD_NOT_LOAD", "value": "inactive" }
         ]);
-        let active_install = vael_home.path().join("installs/vpkg/jdk/21.0.0");
+        let active_install = vael_home.path().join("installs/vpkg/adoptium/jdk/21.0.0");
         let active_env = serde_json::json!([
             { "path": active_install.join("app/bin").to_string_lossy().as_ref() },
             { "key": "JAVA_HOME", "root_env": "JDK_ROOT_HINT", "op": "set" },
@@ -383,14 +385,14 @@ mod tests {
             proj.path(),
             &[
                 TestVersionSpec {
-                    id: "jdk",
+                    id: "adoptium/jdk",
                     version: "17.0.0",
                     active: false,
                     bins: &["java"],
                     env_records: inactive_dir_env,
                 },
                 TestVersionSpec {
-                    id: "jdk",
+                    id: "adoptium/jdk",
                     version: "21.0.0",
                     active: true,
                     bins: &["java"],
@@ -455,7 +457,7 @@ mod tests {
             vael_home.path(),
             proj.path(),
             &[TestVersionSpec {
-                id: "evil",
+                id: "evil/pkg",
                 version: "1.0.0",
                 active: true,
                 bins: &[],

@@ -2,7 +2,7 @@ use std::path::Path;
 use std::process::Command;
 
 use vaelget_config::project_storage_key;
-use vaelget_core::{InstallJournal, InstallScope, InstalledVersion};
+use vaelget_core::{InstallJournal, InstallScope, InstalledVersion, PackageId};
 
 fn vh_bin() -> &'static str {
     env!("CARGO_BIN_EXE_vh")
@@ -27,10 +27,12 @@ fn setup_vaelget_project_db(
     let mut store = vaelget_state::StateStore::open(state_dir.join("state.sqlite")).unwrap();
 
     for ver in versions {
+        let package_id = PackageId::new(ver.id).unwrap();
         let install_dir = vael_data_home
             .join("installs")
             .join("vpkg")
-            .join(ver.id)
+            .join(package_id.scope())
+            .join(package_id.name())
             .join(ver.version);
         let bin_dir = install_dir.join("bin");
         let app_bin_dir = install_dir.join("app").join("bin");
@@ -44,7 +46,7 @@ fn setup_vaelget_project_db(
         })];
         records.extend(ver.env_records.iter().cloned());
         std::fs::write(
-            env_dir.join(format!("vaelget-{}.json", ver.id)),
+            env_dir.join(format!("vaelget-{}.json", package_id.file_slug())),
             serde_json::to_vec_pretty(&records).unwrap(),
         )
         .unwrap();
@@ -78,7 +80,7 @@ fn untrusted_directory_without_state_sqlite_activates_zero_vaelget_entries() {
 
     std::fs::write(
         proj.path().join("vaelenv.yaml"),
-        "format_version: 1\npackages:\n  - ripgrep@14.1.0\n",
+        "format_version: 1\npackages:\n  - neotales/ripgrep@14.1.0\n",
     )
     .unwrap();
 
@@ -118,7 +120,7 @@ fn activate_and_deactivate_honor_host_vaelget_project_precedence_yaml() {
 
     let jdk_home = vael_home
         .path()
-        .join("installs/vpkg/jdk/21.0.0/app")
+        .join("installs/vpkg/adoptium/jdk/21.0.0/app")
         .to_string_lossy()
         .into_owned();
 
@@ -126,7 +128,7 @@ fn activate_and_deactivate_honor_host_vaelget_project_precedence_yaml() {
         vael_home.path(),
         proj_yaml.path(),
         &[VersionSetup {
-            id: "jdk",
+            id: "adoptium/jdk",
             version: "21.0.0",
             active: true,
             bins: &["java"],
@@ -141,7 +143,7 @@ fn activate_and_deactivate_honor_host_vaelget_project_precedence_yaml() {
 
     std::fs::write(
         proj_yaml.path().join("vaelenv.yaml"),
-        "format_version: 1\npackages:\n  jdk: \"21.0.0\"\nenv:\n  OVERRIDE_ME: from_project_yaml\n  DERIVED_JAVA: \"$JAVA_HOME/bin\"\n",
+        "format_version: 1\npackages:\n  \"adoptium/jdk\": \"21.0.0\"\nenv:\n  OVERRIDE_ME: from_project_yaml\n  DERIVED_JAVA: \"$JAVA_HOME/bin\"\n",
     )
     .unwrap();
 
@@ -205,7 +207,7 @@ fn activate_honors_host_vaelget_project_precedence_ts() {
 
     let jdk_home_ts = vael_home
         .path()
-        .join("installs/vpkg/jdk/21.0.0/app")
+        .join("installs/vpkg/adoptium/jdk/21.0.0/app")
         .to_string_lossy()
         .into_owned();
 
@@ -213,7 +215,7 @@ fn activate_honors_host_vaelget_project_precedence_ts() {
         vael_home.path(),
         proj_ts.path(),
         &[VersionSetup {
-            id: "jdk",
+            id: "adoptium/jdk",
             version: "21.0.0",
             active: true,
             bins: &["java"],
@@ -228,7 +230,7 @@ fn activate_honors_host_vaelget_project_precedence_ts() {
         r#"
 import { defineConfig } from "vael:hearth";
 export default defineConfig({
-  packages: ["jdk@21.0.0"],
+  packages: ["adoptium/jdk@21.0.0"],
   env: {
     OVERRIDE_ME: "from_project_ts",
     DERIVED_JAVA: "$JAVA_HOME/bin",
@@ -254,14 +256,14 @@ export default defineConfig({
 
 #[cfg(unix)]
 fn setup_cd_hook_projects(vael_home: &Path, proj_a: &Path, proj_b: &Path, untrusted: &Path) {
-    let jdk21_install = vael_home.join("installs/vpkg/jdk/21.0.0");
-    let jdk17_install = vael_home.join("installs/vpkg/jdk/17.0.0");
+    let jdk21_install = vael_home.join("installs/vpkg/adoptium/jdk/21.0.0");
+    let jdk17_install = vael_home.join("installs/vpkg/adoptium/jdk/17.0.0");
 
     setup_vaelget_project_db(
         vael_home,
         proj_a,
         &[VersionSetup {
-            id: "jdk",
+            id: "adoptium/jdk",
             version: "21.0.0",
             active: true,
             bins: &["java"],
@@ -296,7 +298,7 @@ fn setup_cd_hook_projects(vael_home: &Path, proj_a: &Path, proj_b: &Path, untrus
     );
     std::fs::write(
         proj_a.join("vaelenv.yaml"),
-        "format_version: 1\npackages:\n  - jdk@21.0.0\nenv:\n  OVERRIDE_ME: from_project_a\n  PROJ_ONLY: a_only\n",
+        "format_version: 1\npackages:\n  - adoptium/jdk@21.0.0\nenv:\n  OVERRIDE_ME: from_project_a\n  PROJ_ONLY: a_only\n",
     )
     .unwrap();
 
@@ -304,7 +306,7 @@ fn setup_cd_hook_projects(vael_home: &Path, proj_a: &Path, proj_b: &Path, untrus
         vael_home,
         proj_b,
         &[VersionSetup {
-            id: "jdk",
+            id: "adoptium/jdk",
             version: "17.0.0",
             active: true,
             bins: &["java"],
@@ -324,13 +326,13 @@ fn setup_cd_hook_projects(vael_home: &Path, proj_a: &Path, proj_b: &Path, untrus
     );
     std::fs::write(
         proj_b.join("vaelenv.yaml"),
-        "format_version: 1\npackages:\n  - jdk@17.0.0\n",
+        "format_version: 1\npackages:\n  - adoptium/jdk@17.0.0\n",
     )
     .unwrap();
 
     std::fs::write(
         untrusted.join("vaelenv.yaml"),
-        "format_version: 1\npackages:\n  - evil@1.0.0\n",
+        "format_version: 1\npackages:\n  - evil/pkg@1.0.0\n",
     )
     .unwrap();
 }
@@ -427,8 +429,8 @@ fn bash_cd_hook_enter_switch_and_leave_restores_exact_host_env() {
         proj_b.path(),
         untrusted.path(),
     );
-    let jdk21_install = vael_home.path().join("installs/vpkg/jdk/21.0.0");
-    let jdk17_install = vael_home.path().join("installs/vpkg/jdk/17.0.0");
+    let jdk21_install = vael_home.path().join("installs/vpkg/adoptium/jdk/21.0.0");
+    let jdk17_install = vael_home.path().join("installs/vpkg/adoptium/jdk/17.0.0");
     let script = build_cd_hook_bash_script(
         host_dir.path(),
         proj_a.path(),
@@ -479,13 +481,13 @@ fn vh_tool_exec_runs_vaelget_binary_with_merged_environment() {
     let vael_home = tempfile::tempdir().unwrap();
     let vh_data = tempfile::tempdir().unwrap();
     let proj = tempfile::tempdir().unwrap();
-    let install_dir = vael_home.path().join("installs/vpkg/jdk/21.0.0");
+    let install_dir = vael_home.path().join("installs/vpkg/adoptium/jdk/21.0.0");
 
     setup_vaelget_project_db(
         vael_home.path(),
         proj.path(),
         &[VersionSetup {
-            id: "jdk",
+            id: "adoptium/jdk",
             version: "21.0.0",
             active: true,
             bins: &["show-env"],
@@ -534,7 +536,7 @@ fn vh_tool_exec_runs_vaelget_binary_with_merged_environment() {
 
     std::fs::write(
         proj.path().join("vaelenv.yaml"),
-        "format_version: 1\npackages:\n  - jdk@21.0.0\nenv:\n  OVERRIDE_ME: from_project_yaml\n",
+        "format_version: 1\npackages:\n  - adoptium/jdk@21.0.0\nenv:\n  OVERRIDE_ME: from_project_yaml\n",
     )
     .unwrap();
 
@@ -576,7 +578,7 @@ fn vh_tool_plan_lock_and_verify_handle_vpkg_packages_without_vh344() {
 
     std::fs::write(
         proj.path().join("vaelenv.yaml"),
-        "format_version: 1\npackages:\n  - ripgrep@14.1.0\n",
+        "format_version: 1\npackages:\n  - neotales/ripgrep@14.1.0\n",
     )
     .unwrap();
 
@@ -594,7 +596,7 @@ fn vh_tool_plan_lock_and_verify_handle_vpkg_packages_without_vh344() {
     );
     let plan_json: serde_json::Value = serde_json::from_slice(&plan_out.stdout).unwrap();
     let entry = &plan_json[0];
-    assert_eq!(entry["id"], "ripgrep");
+    assert_eq!(entry["id"], "neotales/ripgrep");
     assert_eq!(entry["version"], "14.1.0");
     assert_eq!(entry["provider"], "vpkg");
     assert_eq!(entry["install_target"], "project");
@@ -621,7 +623,7 @@ fn vh_tool_plan_lock_and_verify_handle_vpkg_packages_without_vh344() {
         vael_home.path(),
         proj.path(),
         &[VersionSetup {
-            id: "ripgrep",
+            id: "neotales/ripgrep",
             version: "14.1.0",
             active: true,
             bins: &["rg"],

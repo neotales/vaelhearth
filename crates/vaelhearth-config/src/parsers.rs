@@ -1773,10 +1773,10 @@ jobs:
         let yaml = r#"
 format_version: 1
 packages:
-  - ripgrep@14.1.0
+  - neotales/ripgrep@14.1.0
   - brew:jq
   - ./tools/custom.vpkg
-  - id: fd
+  - id: neotales/fd
     version: "10.0.0"
     os: [linux, macos]
     ensure: latest
@@ -1784,7 +1784,7 @@ packages:
         let p = parse_project_str(Path::new("vaelenv.yaml"), ConfigFormat::Yaml, yaml)
             .expect("yaml packages list parses");
         assert_eq!(p.tools.len(), 4);
-        assert_eq!(p.tools[0].id, "ripgrep");
+        assert_eq!(p.tools[0].id, "neotales/ripgrep");
         assert_eq!(p.tools[0].version.as_deref(), Some("14.1.0"));
         assert_eq!(p.tools[0].provider.as_deref(), Some("vpkg"));
         assert_eq!(p.tools[0].target, Some(ToolTarget::Project));
@@ -1793,12 +1793,12 @@ packages:
         assert_eq!(p.tools[1].provider.as_deref(), Some("brew"));
         assert_eq!(p.tools[1].target, Some(ToolTarget::User));
 
-        assert_eq!(p.tools[2].id, "custom");
+        assert_eq!(p.tools[2].id, "local/custom");
         assert_eq!(p.tools[2].provider.as_deref(), Some("vpkg"));
         assert_eq!(p.tools[2].url.as_deref(), Some("tools/custom.vpkg"));
         assert_eq!(p.tools[2].target, Some(ToolTarget::Project));
 
-        assert_eq!(p.tools[3].id, "fd");
+        assert_eq!(p.tools[3].id, "neotales/fd");
         assert_eq!(p.tools[3].version.as_deref(), Some("latest"));
         assert_eq!(p.tools[3].os, vec!["linux", "macos"]);
 
@@ -1806,13 +1806,13 @@ packages:
 format_version = 1
 
 [packages]
-ripgrep = "14.1.0"
+"neotales/ripgrep" = "14.1.0"
 "brew:jq" = "*"
 "apt:curl" = "latest"
 "scoop:git" = "*"
 "winget:Git.Git" = "*"
 
-[packages.nextest]
+[packages."neotales/nextest"]
 provider = "cargo"
 package = "cargo-nextest"
 version = "0.9.0"
@@ -1821,7 +1821,7 @@ version = "0.9.0"
             .expect("toml packages map parses");
         let by_id: BTreeMap<&str, &ToolDeclaration> =
             tp.tools.iter().map(|t| (t.id.as_str(), t)).collect();
-        assert_eq!(by_id["ripgrep"].target, Some(ToolTarget::Project));
+        assert_eq!(by_id["neotales/ripgrep"].target, Some(ToolTarget::Project));
         assert_eq!(by_id["jq"].target, Some(ToolTarget::User));
         assert_eq!(by_id["curl"].target, Some(ToolTarget::Host));
         assert_eq!(by_id["curl"].version.as_deref(), Some("latest"));
@@ -1834,15 +1834,15 @@ version = "0.9.0"
             "format_version": 1,
             "packages": [
                 {
-                    "id": "rg",
-                    "source": { "type": "vpkg", "package": "ripgrep" },
+                    "id": "neotales/rg",
+                    "source": { "type": "vpkg", "package": "neotales/ripgrep" },
                     "version": "14.1.0"
                 }
             ]
         }"#;
         let jp = parse_project_str(Path::new("vaelenv.json"), ConfigFormat::Json, json_cfg)
             .expect("json detailed packages parses");
-        assert_eq!(jp.tools[0].id, "ripgrep");
+        assert_eq!(jp.tools[0].id, "neotales/ripgrep");
         assert_eq!(jp.tools[0].provider.as_deref(), Some("vpkg"));
         assert_eq!(jp.tools[0].target, Some(ToolTarget::Project));
     }
@@ -1852,7 +1852,7 @@ version = "0.9.0"
         let yaml_map = r#"
 format_version: 1
 tools:
-  ripgrep: "14.1.0"
+  "neotales/ripgrep": "14.1.0"
   "brew:jq": "*"
 "#;
         let mp = parse_project_str(Path::new("vaelenv.yaml"), ConfigFormat::Yaml, yaml_map)
@@ -1860,14 +1860,14 @@ tools:
         assert_eq!(mp.tools.len(), 2);
         let by_id: BTreeMap<&str, &ToolDeclaration> =
             mp.tools.iter().map(|t| (t.id.as_str(), t)).collect();
-        assert_eq!(by_id["ripgrep"].version.as_deref(), Some("14.1.0"));
+        assert_eq!(by_id["neotales/ripgrep"].version.as_deref(), Some("14.1.0"));
         assert_eq!(by_id["jq"].provider.as_deref(), Some("brew"));
         assert_eq!(by_id["jq"].target, Some(ToolTarget::User));
 
         let yaml_mixed = r#"
 format_version: 1
 tools:
-  - "ripgrep@14.1.0"
+  - "neotales/ripgrep@14.1.0"
   - "brew:jq"
   - id: "github:acme/hello"
     apiBase: "https://example.test"
@@ -1878,7 +1878,7 @@ tools:
         let mx = parse_project_str(Path::new("vaelenv.yaml"), ConfigFormat::Yaml, yaml_mixed)
             .expect("mixed tools list parses");
         assert_eq!(mx.tools.len(), 3);
-        assert_eq!(mx.tools[0].id, "ripgrep");
+        assert_eq!(mx.tools[0].id, "neotales/ripgrep");
         assert_eq!(mx.tools[0].version.as_deref(), Some("14.1.0"));
         assert_eq!(mx.tools[1].id, "jq");
         assert_eq!(mx.tools[1].target, Some(ToolTarget::User));
@@ -1894,7 +1894,7 @@ tools:
     fn rejects_both_packages_and_tools_invalid_scopes_and_bounds() {
         let both = r#"
 format_version: 1
-packages: ["ripgrep"]
+packages: ["neotales/ripgrep"]
 tools: ["jq"]
 "#;
         let err = parse_project_str(Path::new("vaelenv.yaml"), ConfigFormat::Yaml, both)
@@ -1903,7 +1903,7 @@ tools: ["jq"]
 
         let both_with_null = r#"
 format_version: 1
-packages: ["ripgrep"]
+packages: ["neotales/ripgrep"]
 tools:
 "#;
         let err_null = parse_project_str(
@@ -1917,7 +1917,7 @@ tools:
         let bad_apt_scope = r"
 format_version: 1
 packages:
-  - id: curl
+  - id: neotales/curl
     provider: apt
     scope: project
 ";
@@ -1929,7 +1929,7 @@ packages:
         let bad_winget_scope = r"
 format_version: 1
 packages:
-  - id: git
+  - id: neotales/git
     provider: winget
     target: project
 ";
@@ -1944,7 +1944,7 @@ packages:
         let absent_pkg = r"
 format_version: 1
 packages:
-  - id: ripgrep
+  - id: neotales/ripgrep
     ensure: absent
 ";
         let err_absent =
@@ -1955,7 +1955,7 @@ packages:
         let unknown_field = r"
 format_version: 1
 packages:
-  - id: ripgrep
+  - id: neotales/ripgrep
     bogusField: true
 ";
         let err_unknown =
@@ -1964,7 +1964,7 @@ packages:
         assert_eq!(err_unknown.code, "VH117");
 
         let oversized = format!(
-            "format_version: 1\npackages:\n  ripgrep: \"{}\"\n",
+            "format_version: 1\npackages:\n  \"neotales/ripgrep\": \"{}\"\n",
             "a".repeat(vaelget_manifest::MAX_MACHINE_PROFILE_BYTES + 64)
         );
         let err_size = parse_project_str(Path::new("vaelenv.yaml"), ConfigFormat::Yaml, &oversized)
@@ -2006,7 +2006,7 @@ packages:
     #[test]
     fn allows_large_manifest_with_small_packages_section() {
         let big_unrelated_manifest = format!(
-            "format_version: 1\npackages:\n  - ripgrep@14.1.0\nenv:\n  BIG_PAD: \"{}\"\n",
+            "format_version: 1\npackages:\n  - neotales/ripgrep@14.1.0\nenv:\n  BIG_PAD: \"{}\"\n",
             "x".repeat(vaelget_manifest::MAX_MACHINE_PROFILE_BYTES + 4096)
         );
         let big_ok = parse_project_str(
@@ -2016,6 +2016,6 @@ packages:
         )
         .expect("large manifest with small packages section must succeed");
         assert_eq!(big_ok.tools.len(), 1);
-        assert_eq!(big_ok.tools[0].id, "ripgrep");
+        assert_eq!(big_ok.tools[0].id, "neotales/ripgrep");
     }
 }

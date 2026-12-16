@@ -4935,8 +4935,8 @@ dependencies = [
 
 [[package]]
 name = "vaelget-config"
-version = "0.1.0"
-source = "git+https://github.com/neotales/vaelget.git?branch=prototypes#9d8486d76c41c4805cdecd7e47dd0fe7f94201b4"
+version = "0.0.0-alpha.0"
+source = "git+https://github.com/neotales/vaelget.git?branch=prototypes#519eb33724b5de32732cbfd799c86527b596b33e"
 dependencies = [
  "serde",
  "serde_yaml_ng",
@@ -4946,8 +4946,8 @@ dependencies = [
 
 [[package]]
 name = "vaelget-core"
-version = "0.1.0"
-source = "git+https://github.com/neotales/vaelget.git?branch=prototypes#9d8486d76c41c4805cdecd7e47dd0fe7f94201b4"
+version = "0.0.0-alpha.0"
+source = "git+https://github.com/neotales/vaelget.git?branch=prototypes#519eb33724b5de32732cbfd799c86527b596b33e"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -4959,8 +4959,8 @@ dependencies = [
 
 [[package]]
 name = "vaelget-env"
-version = "0.1.0"
-source = "git+https://github.com/neotales/vaelget.git?branch=prototypes#9d8486d76c41c4805cdecd7e47dd0fe7f94201b4"
+version = "0.0.0-alpha.0"
+source = "git+https://github.com/neotales/vaelget.git?branch=prototypes#519eb33724b5de32732cbfd799c86527b596b33e"
 dependencies = [
  "rustix",
  "serde",
@@ -4971,8 +4971,8 @@ dependencies = [
 
 [[package]]
 name = "vaelget-manifest"
-version = "0.1.0"
-source = "git+https://github.com/neotales/vaelget.git?branch=prototypes#9d8486d76c41c4805cdecd7e47dd0fe7f94201b4"
+version = "0.0.0-alpha.0"
+source = "git+https://github.com/neotales/vaelget.git?branch=prototypes#519eb33724b5de32732cbfd799c86527b596b33e"
 dependencies = [
  "semver",
  "serde",
@@ -4984,8 +4984,8 @@ dependencies = [
 
 [[package]]
 name = "vaelget-state"
-version = "0.1.0"
-source = "git+https://github.com/neotales/vaelget.git?branch=prototypes#9d8486d76c41c4805cdecd7e47dd0fe7f94201b4"
+version = "0.0.0-alpha.0"
+source = "git+https://github.com/neotales/vaelget.git?branch=prototypes#519eb33724b5de32732cbfd799c86527b596b33e"
 dependencies = [
  "rusqlite",
  "serde",
