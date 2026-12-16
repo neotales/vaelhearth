@@ -74,11 +74,11 @@ tempfile = "3"
 thiserror = "2"
 toml = { version = "0.9", features = ["preserve_order"] }
 url = "2"
-vaelget-core = { git = "https://github.com/neotales/vaelget.git", branch = "prototypes" }
-vaelget-config = { git = "https://github.com/neotales/vaelget.git", branch = "prototypes" }
-vaelget-manifest = { git = "https://github.com/neotales/vaelget.git", branch = "prototypes" }
-vaelget-env = { git = "https://github.com/neotales/vaelget.git", branch = "prototypes" }
-vaelget-state = { git = "https://github.com/neotales/vaelget.git", branch = "prototypes" }
+vaelget-core = { git = "https://github.com/vaelworks/vaelget.git", branch = "prototypes" }
+vaelget-config = { git = "https://github.com/vaelworks/vaelget.git", branch = "prototypes" }
+vaelget-manifest = { git = "https://github.com/vaelworks/vaelget.git", branch = "prototypes" }
+vaelget-env = { git = "https://github.com/vaelworks/vaelget.git", branch = "prototypes" }
+vaelget-state = { git = "https://github.com/vaelworks/vaelget.git", branch = "prototypes" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
