@@ -95,6 +95,7 @@ pub struct JsRunOutput {
 struct VaelResolver {
     registry: Rc<HostRegistry>,
     external: Rc<ExternalModuleState>,
+    portable_env_loaded: Rc<RefCell<bool>>,
 }
 
 impl VaelResolver {
@@ -104,6 +105,14 @@ impl VaelResolver {
             return None;
         }
         let canonical = format!("vael:{rest}");
+        // Portable `vael:env` is served from the shared inert shim,
+        // never aliased to the legacy registering `vael:hearth` module.
+        // Resolving it records provenance for the whole evaluation
+        // graph, including transitive helper-module imports.
+        if canonical == vaelenv::MODULE_SPECIFIER {
+            *self.portable_env_loaded.borrow_mut() = true;
+            return Some(canonical);
+        }
         if find_builtin(&canonical).is_some() || self.registry.find(&canonical).is_some() {
             return Some(canonical);
         }
@@ -194,6 +203,7 @@ struct VaelLoader {
     registry: Rc<HostRegistry>,
     loaded_files: Rc<RefCell<BTreeSet<PathBuf>>>,
     external: Rc<ExternalModuleState>,
+    portable_env_loaded: Rc<RefCell<bool>>,
 }
 
 impl Loader for VaelLoader {
@@ -203,6 +213,13 @@ impl Loader for VaelLoader {
         name: &str,
         _attributes: Option<ImportAttributes<'js>>,
     ) -> Result<Module<'js, Declared>> {
+        // Serve the shared inert `vael:env` shim verbatim (identity
+        // helpers, frozen default; no registration or globals) and
+        // record that the portable door was loaded in this evaluation.
+        if name == vaelenv::MODULE_SPECIFIER {
+            *self.portable_env_loaded.borrow_mut() = true;
+            return Module::declare(ctx.clone(), name, vaelenv::MODULE_JS);
+        }
         if let Some(builtin) = find_builtin(name) {
             let source = build_esm_wrapper(builtin.specifier, builtin.exports);
             return Module::declare(ctx.clone(), name, source);
@@ -334,6 +351,7 @@ fn install_runtime_globals<'js>(
 fn build_host_context(
     options: VaelJsOptions,
     loaded_files: &Rc<RefCell<BTreeSet<PathBuf>>>,
+    portable_env_loaded: &Rc<RefCell<bool>>,
 ) -> Rc<HostContext> {
     let active_context = if options.active_context.is_empty() {
         DEFAULT_CONTEXT.to_owned()
@@ -375,6 +393,8 @@ fn build_host_context(
         schedules: options.schedules,
         ssh_state: Rc::new(RefCell::new(vaeljs_std::ssh::SshState::new())),
         loaded_files: Rc::clone(loaded_files),
+        portable_env_loaded: Rc::clone(portable_env_loaded),
+        legacy_registration_seen: Rc::new(RefCell::new(false)),
         evaluated_project: Rc::new(RefCell::new(None)),
         registered_task_handlers: Rc::new(RefCell::new(BTreeMap::new())),
         registered_step_handlers: Rc::new(RefCell::new(BTreeMap::new())),
@@ -550,13 +570,14 @@ where
     let project_root = options.project_root.clone();
     let loaded_files = Rc::new(RefCell::new(BTreeSet::new()));
     let loaded_external_modules = Rc::new(RefCell::new(BTreeSet::new()));
+    let portable_env_loaded = Rc::new(RefCell::new(false));
     let external = Rc::new(ExternalModuleState::new(
         module_policy,
         project_root,
         remote_transport,
         Rc::clone(&loaded_external_modules),
     ));
-    let host = build_host_context(options, &loaded_files);
+    let host = build_host_context(options, &loaded_files, &portable_env_loaded);
 
     let rt = rquickjs::Runtime::new().map_err(|e| {
         Diagnostic::new(
@@ -569,11 +590,13 @@ where
         VaelResolver {
             registry: Rc::clone(&registry),
             external: Rc::clone(&external),
+            portable_env_loaded: Rc::clone(&portable_env_loaded),
         },
         VaelLoader {
             registry: Rc::clone(&registry),
             loaded_files: Rc::clone(&loaded_files),
             external,
+            portable_env_loaded,
         },
     );
 
@@ -654,6 +677,144 @@ fn evaluate_module_source<'js>(
     Ok(ns.as_value().clone())
 }
 
+/// Single ingestion point for a config module's default export.
+///
+/// Provenance is tracked during evaluation, never inferred from the
+/// exported value (the portable `vael:env` helpers are the identity
+/// function, so a value they touched is indistinguishable from a
+/// hand-built one):
+///
+/// - `portable_loaded`: the inert `vael:env` shim was resolved/loaded
+///   anywhere in the evaluation graph for this file.
+/// - `legacy_registered`: a legacy registering API ran (`vael:hearth`
+///   `defineConfig`/`defineEnv`, or another legacy door such as
+///   `vael:tasks` that already populated the evaluated project).
+/// - `default_present`: the namespace has a `default` binding
+///   (presence, not truthiness).
+///
+/// Mixed sources (all three) are rejected naming the two sources and
+/// never any values, based on binding presence before any conversion
+/// of the default value.
+///
+/// Non-portable evaluations keep the exact pre-adapter behaviour,
+/// which differs by call site and is preserved deliberately:
+///
+/// - Config loading: legacy registration is the sole ingestion and an
+///   object default is ignored when anything registered; a default
+///   that does not convert to an object (`null`, `undefined`, numbers,
+///   …) is silently ignored, as before.
+/// - Handler/step/hook re-evaluation (`evaluate_entry_module`): an
+///   object default is ingested unconditionally, even after legacy
+///   registration — this is the established re-evaluation semantics
+///   by which a default's task/step/hook handlers replace the
+///   registered ones at invocation time. Non-object defaults are
+///   likewise ignored.
+///
+/// Portable-only evaluations (shim loaded, nothing legacy registered)
+/// are the new door: the default must be a config object and is
+/// ingested exactly once.
+#[derive(Clone, Copy)]
+enum DefaultIngestion {
+    Config,
+    Handler,
+}
+
+fn ingest_default_object<'js>(
+    ctx: &Ctx<'js>,
+    host: &HostContext,
+    def_obj: &Object<'js>,
+    source: &str,
+    category: DiagnosticCategory,
+) -> std::result::Result<(), Diagnostic> {
+    crate::modules::hearth::ingest_project_object(ctx, host, def_obj)
+        .catch(ctx)
+        .map_err(|caught| {
+            Diagnostic::new(
+                category,
+                "VH604",
+                format!("invalid default export in {source}: {caught}"),
+            )
+        })
+}
+
+fn ingest_default_export<'js>(
+    ctx: &Ctx<'js>,
+    host: &HostContext,
+    ns_val: &Value<'js>,
+    source: &str,
+    kind: DefaultIngestion,
+) -> std::result::Result<(), Diagnostic> {
+    let Some(ns_obj) = ns_val.as_object() else {
+        return Ok(());
+    };
+    if !ns_obj.contains_key("default").unwrap_or(false) {
+        return Ok(());
+    }
+    // Snapshot after evaluation settled (`evaluate_module_source`
+    // drains the top-level promise) and before this ingestion, so a
+    // portable default cannot pollute its own provenance bits.
+    let portable_loaded = host.is_portable_env_loaded();
+    let legacy_registered = host.has_legacy_registration();
+    if portable_loaded && legacy_registered {
+        return Err(Diagnostic::new(
+            DiagnosticCategory::Validation,
+            "VH604",
+            format!(
+                "mixed configuration sources in {source}: evaluation loaded the portable `vael:env` module and also invoked legacy registration (`vael:hearth` defineConfig/defineEnv or another legacy registering API) while exporting a default; remove one source (mixed sources are rejected, never merged or silently discarded)"
+            ),
+        ));
+    }
+    let category = match kind {
+        DefaultIngestion::Config => DiagnosticCategory::Validation,
+        DefaultIngestion::Handler => DiagnosticCategory::Runtime,
+    };
+    if !portable_loaded {
+        // Pre-adapter conversion semantics: only `Option<Object>`
+        // successes are ingested; anything else is ignored, never an
+        // error, in both call sites.
+        let legacy_default: Option<Object<'js>> = ns_obj
+            .get::<_, Option<Object<'js>>>("default")
+            .ok()
+            .flatten();
+        return match kind {
+            DefaultIngestion::Config => {
+                if legacy_registered {
+                    Ok(())
+                } else if let Some(def_obj) = legacy_default {
+                    ingest_default_object(ctx, host, &def_obj, source, category)
+                } else {
+                    Ok(())
+                }
+            }
+            DefaultIngestion::Handler => {
+                if let Some(def_obj) = legacy_default {
+                    ingest_default_object(ctx, host, &def_obj, source, category)
+                } else {
+                    Ok(())
+                }
+            }
+        };
+    }
+    // Portable-only: presence was established above, so a non-object
+    // default is a hard error on the new door (no legacy file could
+    // have relied on ignoring it through this door).
+    let def_val: Value<'js> = ns_obj.get("default").map_err(|caught| {
+        Diagnostic::new(
+            category,
+            "VH604",
+            format!("invalid default export in {source}: {caught}"),
+        )
+    })?;
+    let Some(def_obj) = def_val.as_object().cloned() else {
+        return Err(Diagnostic::new(
+            category,
+            "VH604",
+            format!("invalid default export in {source}: default export must be a config object"),
+        ));
+    };
+    ingest_default_object(ctx, host, &def_obj, source, category)
+}
+
 /// Evaluates a `.vaelenv.ts` / `vaelenv.ts` / `.js` entry point and extracts the declarative `Project`.
 ///
 /// # Errors
@@ -682,23 +843,13 @@ pub fn eval_config_file(
 
     let (host, out) = run_with_runtime(options, |ctx, host| {
         let ns_val = evaluate_module_source(ctx, host, &module_name, &js_source)?;
-        if let Some(ns_obj) = ns_val.as_object()
-            && let Ok(Some(def)) = ns_obj.get::<_, Option<Object<'_>>>("default")
-            && host.evaluated_project.borrow().is_none()
-        {
-            crate::modules::hearth::ingest_project_object(ctx, host, &def)
-                .catch(ctx)
-                .map_err(|caught| {
-                    Diagnostic::new(
-                        DiagnosticCategory::Validation,
-                        "VH604",
-                        format!(
-                            "invalid default export in {}: {caught}",
-                            canonical.display()
-                        ),
-                    )
-                })?;
-        }
+        ingest_default_export(
+            ctx,
+            host,
+            &ns_val,
+            &canonical.display().to_string(),
+            DefaultIngestion::Config,
+        )?;
         Ok(())
     })?;
 
@@ -794,19 +945,12 @@ fn evaluate_entry_module(
     js_source: &str,
 ) -> std::result::Result<(), Diagnostic> {
     let ns_val = evaluate_module_source(ctx, host, module_name, js_source)?;
-    if let Some(ns_obj) = ns_val.as_object()
-        && let Ok(Some(def)) = ns_obj.get::<_, Option<Object<'_>>>("default")
-    {
-        crate::modules::hearth::ingest_project_object(ctx, host, &def)
-            .catch(ctx)
-            .map_err(|caught| {
-                Diagnostic::new(
-                    DiagnosticCategory::Runtime,
-                    "VH604",
-                    format!("invalid default export: {caught}"),
-                )
-            })?;
-    }
+    // Handler re-evaluation has its own pre-adapter semantics (see
+    // `ingest_default_export`): non-portable object defaults ingest
+    // unconditionally so default handlers replace registered ones,
+    // portable-only defaults ingest once, and genuinely mixed files
+    // are still rejected here.
+    ingest_default_export(ctx, host, &ns_val, module_name, DefaultIngestion::Handler)?;
     Ok(())
 }
 

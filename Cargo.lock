@@ -4934,6 +4934,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "vaelenv"
+version = "0.0.0-alpha.0"
+source = "git+https://github.com/vaelworks/vaelenv.git?rev=424a475cfac4220af3540cfc8b50287231e5e92f#424a475cfac4220af3540cfc8b50287231e5e92f"
+
+[[package]]
 name = "vaelget-config"
 version = "0.0.0-alpha.0"
 source = "git+https://github.com/vaelworks/vaelget.git?branch=prototypes#4b5422c95cc4f2c32f3a06e0afb6a6adb5ea8bf7"
@@ -5004,6 +5009,7 @@ dependencies = [
  "serde_yaml",
  "tempfile",
  "toml 0.9.12+spec-1.1.0",
+ "vaelenv",
  "vaelget-core",
  "vaelget-manifest",
  "vaelhearth-core",
@@ -5033,6 +5039,7 @@ dependencies = [
  "vael-mod-ospm",
  "vael-mod-tasks",
  "vael-mod-vaults",
+ "vaelenv",
  "vaelget-core",
  "vaelget-manifest",
  "vaelhearth-config",

@@ -1,0 +1,9 @@
+# Shared cross-host fixture (TOML form): identical `packages` declaration to
+# the sibling vaelenv.ts / vaelenv.yaml in this directory. See README.md.
+format_version = 1
+packages = [
+  "neotales/ripgrep@14.1.0",
+  "brew:jq",
+  "./tools/custom.vpkg",
+  { id = "neotales/fd", version = "10.0.0", os = ["linux", "macos"] },
+]

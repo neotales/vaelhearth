@@ -25,6 +25,7 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 url.workspace = true
+vaelenv.workspace = true
 vaelget-core.workspace = true
 vaelget-manifest.workspace = true
 vaeljs-builtins.workspace = true

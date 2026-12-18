@@ -1,0 +1,173 @@
+#!/usr/bin/env vjs
+// Repeatable strict TypeScript gate for the portable `vael:env` types.
+//
+// Emits Vaelhearth's actual type declarations with `vh types init` into a
+// scratch project, installs the pinned TypeScript compiler there (exactly
+// TYPESCRIPT_VERSION, never a floating range), then proves:
+//   1. the emitted types declare module "vael:env" exactly once;
+//   2. named AND default `vael:env` imports type-check under strict mode
+//      (fixture: crates/vaelhearth-js/tests/fixtures/types/vael-env-positive.ts,
+//       copied to .vaelenv.ts so the emitted tsconfig includes it);
+//   3. a schema-v1 violation (`schemaVersion: 2`) is rejected by tsc with
+//      TS2322, proving the emitted types are active, not `any`.
+//
+// Usage (from the repository root):  vjs eng/check-vael-env-types.vts
+// Scratch layout (default: <repo>/.tmp/vaelhearth-env-types-check,
+// gitignored; override with VAELHEARTH_TYPES_CHECK_DIR):
+//   <scratch>/tools   pinned TypeScript install (reused when version matches)
+//   <scratch>/proj    wiped and re-emitted on every run
+// Requires: cargo (to build/emits via vh) and bun (only to install the
+// pinned TypeScript into the scratch tools directory on first use).
+
+import { execSync } from "vael:exec";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import process from "node:process";
+import { fileURLToPath } from "node:url";
+
+const TYPESCRIPT_VERSION = "7.1.2";
+const DECLARATION = 'declare module "vael:env"';
+
+const SCRIPT_PATH = fileURLToPath(import.meta.url);
+const REPO_ROOT = dirname(dirname(SCRIPT_PATH));
+const POSITIVE_FIXTURE = join(
+  REPO_ROOT,
+  "crates/vaelhearth-js/tests/fixtures/types/vael-env-positive.ts",
+);
+const NEGATIVE_FIXTURE = join(
+  REPO_ROOT,
+  "crates/vaelhearth-js/tests/fixtures/types/vael-env-negative.ts",
+);
+const SCRATCH =
+  process.env.VAELHEARTH_TYPES_CHECK_DIR ?? join(REPO_ROOT, ".tmp", "vaelhearth-env-types-check");
+const TOOLS_DIR = join(SCRATCH, "tools");
+const PROJ_DIR = join(SCRATCH, "proj");
+
+function fail(message: string): never {
+  throw new Error(message);
+}
+
+function run(argv: string[], cwd: string): { code: number; out: string; err: string } {
+  const output = execSync(argv, { cwd, stdout: "piped", stderr: "piped" });
+  return { code: output.code, out: output.text(), err: output.errorText() };
+}
+
+function runChecked(argv: string[], cwd: string, label: string): string {
+  let result: { code: number; out: string; err: string };
+  try {
+    result = run(argv, cwd);
+  } catch (error) {
+    fail(`${label} could not start (${argv[0]}): ${String(error)}`);
+  }
+  if (result.code !== 0) {
+    fail(`${label} failed (exit ${result.code}):\n${result.out}\n${result.err}`);
+  }
+  return result.out;
+}
+
+function tscVersion(tscBin: string): string {
+  let result: { code: number; out: string; err: string };
+  try {
+    result = run([tscBin, "--version"], TOOLS_DIR);
+  } catch {
+    return "";
+  }
+  return result.code === 0 ? result.out.trim() : "";
+}
+
+function ensurePinnedTsc(): string {
+  const tscBin = join(TOOLS_DIR, "node_modules", ".bin", "tsc");
+  if (existsSync(tscBin) && tscVersion(tscBin) === `Version ${TYPESCRIPT_VERSION}`) {
+    return tscBin;
+  }
+  mkdirSync(TOOLS_DIR, { recursive: true });
+  // Exact pin (no caret/range): the version is part of the gate contract.
+  writeFileSync(
+    join(TOOLS_DIR, "package.json"),
+    `${JSON.stringify({ dependencies: { typescript: TYPESCRIPT_VERSION } }, null, 2)}\n`,
+  );
+  runChecked(["bun", "install"], TOOLS_DIR, `install pinned typescript@${TYPESCRIPT_VERSION}`);
+  const version = tscVersion(tscBin);
+  if (version !== `Version ${TYPESCRIPT_VERSION}`) {
+    fail(`pinned tsc not usable: expected Version ${TYPESCRIPT_VERSION}, got ${JSON.stringify(version)}`);
+  }
+  return tscBin;
+}
+
+function collectDts(dir: string, files: string[]): void {
+  for (const name of readdirSync(dir).sort()) {
+    const path = join(dir, name);
+    const stat = lstatSync(path);
+    if (stat.isDirectory()) collectDts(path, files);
+    else if (stat.isFile() && name.endsWith(".d.ts")) files.push(path);
+  }
+}
+
+function assertSingleVaelEnvDeclaration(typesDir: string): void {
+  if (!existsSync(join(typesDir, "vael", "env.d.ts"))) {
+    fail(`emitted types missing vael/env.d.ts under ${typesDir}`);
+  }
+  const files: string[] = [];
+  collectDts(typesDir, files);
+  let declarations = 0;
+  for (const file of files) {
+    declarations += readFileSync(file, "utf8").split(DECLARATION).length - 1;
+  }
+  if (declarations !== 1) {
+    fail(`expected exactly 1 \`${DECLARATION}\` in emitted types, found ${declarations}`);
+  }
+  console.log(`ok: exactly one \`${DECLARATION}\` across ${files.length} emitted .d.ts files`);
+}
+
+function main(): void {
+  const tscBin = ensurePinnedTsc();
+  console.log(`ok: pinned tsc ${tscVersion(tscBin)} (${tscBin})`);
+
+  rmSync(PROJ_DIR, { recursive: true, force: true });
+  mkdirSync(PROJ_DIR, { recursive: true });
+  runChecked(
+    ["cargo", "run", "-q", "-p", "vhearth", "--bin", "vh", "--", "types", "init", PROJ_DIR, "--out", "types", "--force"],
+    REPO_ROOT,
+    "vh types init",
+  );
+  const typesDir = join(PROJ_DIR, "types");
+  assertSingleVaelEnvDeclaration(typesDir);
+
+  // Positive: named + default imports under the emitted strict tsconfig
+  // (the fixture lands at .vaelenv.ts, which the generated tsconfig includes).
+  writeFileSync(join(PROJ_DIR, ".vaelenv.ts"), readFileSync(POSITIVE_FIXTURE, "utf8"));
+  runChecked([tscBin, "-p", join(PROJ_DIR, "tsconfig.json")], PROJ_DIR, "strict positive type-check");
+  console.log("ok: strict positive type-check (named + default vael:env imports)");
+
+  // Negative: schemaVersion: 2 must be rejected with the literal-type error.
+  const negativePath = join(PROJ_DIR, "negative.ts");
+  writeFileSync(negativePath, readFileSync(NEGATIVE_FIXTURE, "utf8"));
+  const negative = run(
+    [
+      tscBin,
+      "--ignoreConfig",
+      "--noEmit",
+      "--strict",
+      "--skipLibCheck",
+      "--module",
+      "esnext",
+      "--moduleResolution",
+      "bundler",
+      "--target",
+      "es2023",
+      "--allowImportingTsExtensions",
+      negativePath,
+      join(typesDir, "index.d.ts"),
+    ],
+    PROJ_DIR,
+  );
+  const combined = `${negative.out}\n${negative.err}`;
+  if (negative.code === 0 || !combined.includes("TS2322") || !combined.includes("is not assignable to type '1'")) {
+    fail(`negative type-check must fail with TS2322 literal error (exit ${negative.code}):\n${combined}`);
+  }
+  console.log("ok: negative type-check rejected (TS2322 schemaVersion literal)");
+
+  console.log(`PASS: vael:env strict TS gate (scratch: ${resolve(SCRATCH)})`);
+}
+
+main();

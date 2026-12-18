@@ -37,6 +37,12 @@ impl HostModule for HearthModule {
         let define_fn = Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>, config: Object<'js>| -> Result<Object<'js>> {
+                // `vael:hearth` defineConfig/defineEnv is the legacy
+                // registering door: record provenance before ingestion
+                // so a portable `vael:env` load in the same evaluation
+                // can be rejected as mixed at the single ingestion
+                // point. The inert `vael:env` helpers never do this.
+                host_def.mark_legacy_registration();
                 ingest_project_object(&ctx, &host_def, &config)?;
                 Ok(config)
             },

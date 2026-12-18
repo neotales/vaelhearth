@@ -91,6 +91,16 @@ pub struct HostContext {
     pub schedules: Vec<ProjectScheduleInfo>,
     pub ssh_state: Rc<RefCell<SshState>>,
     pub loaded_files: Rc<RefCell<BTreeSet<PathBuf>>>,
+    /// Set when the inert portable `vael:env` shim is resolved/loaded
+    /// during the current evaluation (including transitively via a
+    /// helper module). Tracking provenance, never value shape.
+    pub portable_env_loaded: Rc<RefCell<bool>>,
+    /// Set when a legacy registering API (`vael:hearth`
+    /// `defineConfig`/`defineEnv`) is invoked during evaluation.
+    /// Registration through `vael:tasks`/`vael:tools` is also visible
+    /// via `evaluated_project` becoming `Some`; see
+    /// [`Self::has_legacy_registration`].
+    pub legacy_registration_seen: Rc<RefCell<bool>>,
     pub evaluated_project: Rc<RefCell<Option<Project>>>,
     pub registered_task_handlers:
         Rc<RefCell<BTreeMap<String, Persistent<rquickjs::Function<'static>>>>>,
@@ -101,6 +111,33 @@ pub struct HostContext {
     pub timers: Rc<RefCell<crate::timers::TimerQueue>>,
     pub reactor: Rc<crate::reactor::AsyncReactor>,
     pub db_state: Rc<RefCell<crate::builtin_db::DbState>>,
+}
+
+impl HostContext {
+    /// Records that the portable `vael:env` shim was loaded in this evaluation.
+    pub fn mark_portable_env_loaded(&self) {
+        *self.portable_env_loaded.borrow_mut() = true;
+    }
+
+    /// Records that a legacy registering API was invoked in this evaluation.
+    pub fn mark_legacy_registration(&self) {
+        *self.legacy_registration_seen.borrow_mut() = true;
+    }
+
+    /// Whether the portable `vael:env` shim was loaded in this evaluation.
+    #[must_use]
+    pub fn is_portable_env_loaded(&self) -> bool {
+        *self.portable_env_loaded.borrow()
+    }
+
+    /// Whether any legacy registration happened in this evaluation:
+    /// either the explicit `vael:hearth` flag, or another legacy door
+    /// (`vael:tasks` `task`/`job`, `vael:tools` require-on-tools) that
+    /// already populated `evaluated_project`.
+    #[must_use]
+    pub fn has_legacy_registration(&self) -> bool {
+        *self.legacy_registration_seen.borrow() || self.evaluated_project.borrow().is_some()
+    }
 }
 
 /// Trait implemented by custom `vael:*` host modules embedded into Vaelhearth's JS runtime.

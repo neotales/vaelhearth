@@ -50,6 +50,9 @@ neotales-ospm-unix = { path = "submodules/rs-ospm/unix", features = ["all"] }
 neotales-ospm-windows = { path = "submodules/rs-ospm/windows", features = ["chocolatey-cli", "installers-local", "scoop-cli", "winget-cli"] }
 neotales-vaults = { path = "submodules/rs-vaults", features = ["age-json", "age-sqlite"] }
 
+# Shared vaelenv library, pinned to an exact revision (not yet published
+# to a registry); bump the rev deliberately, never track a branch.
+vaelenv = { git = "https://github.com/vaelworks/vaelenv.git", rev = "424a475cfac4220af3540cfc8b50287231e5e92f" }
 vaeljs-builtins = { version = "=0.0.0-alpha.7", features = ["ansi", "assert", "chars", "concurrency", "console", "db", "error", "fmt", "os", "path", "resilience", "results", "slices", "strings", "uuid"] }
 vaeljs-dbapi = { version = "=0.0.0-alpha.7", default-features = false, features = ["all-drivers"] }
 vaeljs-dts = "=0.0.0-alpha.7"

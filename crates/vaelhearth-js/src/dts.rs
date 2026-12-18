@@ -55,6 +55,10 @@ pub fn files() -> Vec<DtsFile> {
     }
 
     for (rel, content) in [
+        // Portable `vael:env` types from the shared `vaelenv` crate,
+        // included exactly once. Vaelhearth declares no second
+        // `vael:env` module and never aliases it to `vael:hearth`.
+        ("vael/env.d.ts", vaelenv::MODULE_DTS),
         ("vael/exec-ext.d.ts", EXEC_EXT_DTS),
         ("vael/hearth.d.ts", HEARTH_DTS),
         ("vael/tasks.d.ts", TASKS_DTS),
@@ -246,6 +250,21 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn dts_bundle_includes_portable_vael_env_exactly_once() {
+        let all = files();
+        let env_files: Vec<&DtsFile> = all.iter().filter(|f| f.path == "vael/env.d.ts").collect();
+        assert_eq!(env_files.len(), 1);
+        assert_eq!(env_files[0].content, vaelenv::MODULE_DTS);
+        let bundle = render_bundle();
+        assert_eq!(bundle.matches("declare module \"vael:env\"").count(), 1);
+        let index = &all[0];
+        assert_eq!(index.path, "index.d.ts");
+        assert_eq!(index.content.matches("./vael/env.d.ts").count(), 1);
+        // The portable module is distinct from the legacy registering one.
+        assert_eq!(bundle.matches("declare module \"vael:hearth\"").count(), 1);
     }
 
     #[test]

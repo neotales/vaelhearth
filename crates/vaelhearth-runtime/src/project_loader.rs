@@ -23,9 +23,26 @@ pub struct LoadedProject {
     pub cache_hit: bool,
 }
 
+/// Revision of the JS evaluator's ingestion semantics baked into cached
+/// evaluations.
+///
+/// Cache validity depends on more than the project format version and
+/// input hashes: when evaluator semantics change (e.g. the portable
+/// `vael:env` ingestion rules), evaluations cached by older semantics
+/// must never be served again for unchanged inputs. Bump this whenever
+/// `eval_config_file` semantics change incompatibly. Revision 1 is the
+/// first revisioned semantics (portable `vael:env` adapter); manifests
+/// written before this field existed deserialize as revision 0 and are
+/// always invalid, and the cache file key also derives from the
+/// revision so pre-revision cache files are not even looked up.
+pub(crate) const EVAL_SEMANTICS_REVISION: u32 = 1;
+
 #[derive(Serialize, Deserialize)]
 struct CachedEvalManifest {
     schema_version: u32,
+    /// Evaluator semantics revision; absent in pre-revision manifests.
+    #[serde(default)]
+    evaluator_revision: u32,
     os: String,
     arch: String,
     context: String,
@@ -224,6 +241,7 @@ fn load_ts_with_cache(
     {
         let record = CachedEvalManifest {
             schema_version: FORMAT_VERSION,
+            evaluator_revision: EVAL_SEMANTICS_REVISION,
             os: std::env::consts::OS.to_owned(),
             arch: std::env::consts::ARCH.to_owned(),
             context: active_ctx.to_owned(),
@@ -258,6 +276,8 @@ fn cache_path_for_entry(
     hasher.update(b"|");
     hasher.update(active_ctx.as_bytes());
     hasher.update(b"|");
+    hasher.update(EVAL_SEMANTICS_REVISION.to_le_bytes());
+    hasher.update(b"|");
     hasher.update([
         u8::from(module_policy.allow_npm),
         u8::from(module_policy.allow_github),
@@ -284,6 +304,7 @@ fn is_cache_valid(
     module_policy: &JsModulePolicy,
 ) -> bool {
     if cached.schema_version != FORMAT_VERSION
+        || cached.evaluator_revision != EVAL_SEMANTICS_REVISION
         || cached.os != std::env::consts::OS
         || cached.arch != std::env::consts::ARCH
         || cached.context != active_ctx
@@ -303,4 +324,128 @@ fn is_cache_valid(
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vaelhearth_core::{EnvironmentEntry, SourceSpan};
+
+    fn stale_project() -> Project {
+        Project {
+            format_version: FORMAT_VERSION,
+            environment: vec![
+                EnvironmentEntry {
+                    key: "CURRENT".to_owned(),
+                    value: "stale-cached".to_owned(),
+                    source: SourceSpan::new("vaelenv.ts", 1, 1),
+                    secret: false,
+                },
+                EnvironmentEntry {
+                    key: "STALE_ONLY".to_owned(),
+                    value: "must-not-serve".to_owned(),
+                    source: SourceSpan::new("vaelenv.ts", 1, 1),
+                    secret: false,
+                },
+            ],
+            ..Project::default()
+        }
+    }
+
+    #[test]
+    fn pre_revision_manifest_deserializes_as_revision_zero_and_is_invalid() {
+        // A manifest written before evaluator_revision existed has no
+        // such field; it must deserialize (serde default) and be rejected.
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("vaelenv.ts");
+        std::fs::write(&entry, "export default { env: { CURRENT: \"fresh\" } };\n").unwrap();
+        let canonical = std::fs::canonicalize(&entry).unwrap();
+        let inputs = hash_files(std::iter::once(canonical.as_path())).unwrap();
+        let policy =
+            resolve_js_module_policy(Some(dir.path()), &JsModulePolicyOverrides::default());
+
+        let old_style = serde_json::json!({
+            "schema_version": FORMAT_VERSION,
+            "os": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+            "context": "default",
+            "allow_npm": policy.allow_npm,
+            "allow_github": policy.allow_github,
+            "inputs": inputs,
+            "project": stale_project(),
+        })
+        .to_string();
+        let cached: CachedEvalManifest = serde_json::from_str(&old_style).unwrap();
+        assert_eq!(cached.evaluator_revision, 0);
+        assert!(!is_cache_valid(&cached, "default", &policy));
+    }
+
+    #[test]
+    fn old_revision_cache_is_not_served_after_upgrade() {
+        // Upgrade regression: a cache record from pre-revision evaluator
+        // semantics (revision 0) with otherwise-valid inputs/schema/
+        // policy must be bypassed; the project is re-evaluated and the
+        // cache rewritten at the current revision.
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("vaelenv.ts");
+        std::fs::write(&entry, "export default { env: { CURRENT: \"fresh\" } };\n").unwrap();
+
+        let policy =
+            resolve_js_module_policy(Some(dir.path()), &JsModulePolicyOverrides::default());
+        let canonical = std::fs::canonicalize(&entry).unwrap();
+        let inputs = hash_files(std::iter::once(canonical.as_path())).unwrap();
+        let stale = CachedEvalManifest {
+            schema_version: FORMAT_VERSION,
+            evaluator_revision: 0,
+            os: std::env::consts::OS.to_owned(),
+            arch: std::env::consts::ARCH.to_owned(),
+            context: "default".to_owned(),
+            allow_npm: policy.allow_npm,
+            allow_github: policy.allow_github,
+            inputs,
+            project: stale_project(),
+        };
+        let cache_file = cache_path_for_entry(cache_dir.path(), &entry, "default", &policy);
+        std::fs::write(&cache_file, serde_json::to_string_pretty(&stale).unwrap()).unwrap();
+
+        let loaded = load_project(
+            Some(&entry),
+            dir.path(),
+            Some("default"),
+            true,
+            Some(cache_dir.path()),
+        )
+        .expect("project must re-evaluate when the cached revision is stale");
+        assert!(!loaded.cache_hit);
+        let current = loaded
+            .project
+            .environment
+            .iter()
+            .find(|e| e.key == "CURRENT")
+            .expect("current env present");
+        assert_eq!(current.value, "fresh");
+        assert!(
+            loaded
+                .project
+                .environment
+                .iter()
+                .all(|e| e.key != "STALE_ONLY"),
+            "stale cached project must never be served after upgrade"
+        );
+
+        // The rewritten record is at the current revision and now hits.
+        let rewritten: CachedEvalManifest =
+            serde_json::from_str(&std::fs::read_to_string(&cache_file).unwrap()).unwrap();
+        assert_eq!(rewritten.evaluator_revision, EVAL_SEMANTICS_REVISION);
+        let reloaded = load_project(
+            Some(&entry),
+            dir.path(),
+            Some("default"),
+            true,
+            Some(cache_dir.path()),
+        )
+        .expect("project must load from the rewritten cache");
+        assert!(reloaded.cache_hit);
+    }
 }
