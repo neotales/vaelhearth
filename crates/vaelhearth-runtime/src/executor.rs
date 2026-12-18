@@ -3777,6 +3777,20 @@ jobs:
                     _ => 2,
                 }
             }
+            Some("emit-block") if args.len() == 3 => {
+                let Ok(seconds) = args[2].parse::<u64>() else {
+                    return 2;
+                };
+                write_pid_file(Path::new(&args[1]));
+                let mut stdout = std::io::stdout().lock();
+                let _ = writeln!(stdout, "::add-mask::early-secret");
+                let _ = writeln!(stdout, "early-secret");
+                let _ = writeln!(stdout, "accepted-line");
+                let _ = writeln!(stdout, "::add-mask::queued-secret");
+                let _ = stdout.flush();
+                std::thread::sleep(Duration::from_secs(seconds));
+                0
+            }
             _ => 2,
         }
     }
@@ -3900,12 +3914,35 @@ jobs:
         timeout_secs: Option<u64>,
         cancel: &CancelWhen,
     ) -> (WaitStatus, Duration) {
+        let (result, _effects) =
+            run_spawn_case_inner(cmd, timeout_secs, cancel, None, None, SecretRedactor::new());
+        result.expect("spawn_and_wait failed")
+    }
+
+    /// Result of `run_spawn_case_inner`: the supervisor outcome (or its VH610
+    /// message) plus the shared effects cell.
+    #[cfg(any(unix, windows))]
+    type SpawnCaseResult = (
+        Result<(WaitStatus, Duration), String>,
+        Arc<Mutex<CommandEffects>>,
+    );
+
+    /// Runs `spawn_and_wait` (watchdog thread in `run_spawn_case`) returning the
+    /// raw result plus the shared effects cell, for lifecycle assertions.
+    #[cfg(any(unix, windows))]
+    fn run_spawn_case_inner(
+        cmd: neotales_exec::Command,
+        timeout_secs: Option<u64>,
+        cancel: &CancelWhen,
+        stdout_sink: Option<vaelhearth_js::host::StreamSink>,
+        stderr_sink: Option<vaelhearth_js::host::StreamSink>,
+        redactor: SecretRedactor,
+    ) -> SpawnCaseResult {
         let cancel = cancel.clone();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let dir = tempfile::tempdir().unwrap();
             let entry = dir.path().join("vaelenv.yaml");
-            let redactor = SecretRedactor::new();
             let policy = CapabilityPolicy::AllowAll;
             let cancel_flag = TaskCancellation::new();
             let group_cancel = TaskCancellation::new();
@@ -3936,8 +3973,8 @@ jobs:
                 inventory_bridge: None,
                 secret_resolver: None,
                 js_module_policy: vaelhearth_js::JsModulePolicy::default(),
-                stdout: None,
-                stderr: None,
+                stdout: stdout_sink,
+                stderr: stderr_sink,
             };
             match cancel {
                 CancelWhen::Never => {}
@@ -3954,15 +3991,15 @@ jobs:
             let effects = Arc::new(Mutex::new(CommandEffects::default()));
             let started = Instant::now();
             let outcome = spawn_and_wait(cmd, timeout_secs, &combined, "test", &effects, &opts);
-            let _ = tx.send(
+            let _ = tx.send((
                 outcome
                     .map(|status| (status, started.elapsed()))
                     .map_err(|diag| diag.message),
-            );
+                Arc::clone(&effects),
+            ));
         });
         rx.recv_timeout(Duration::from_secs(20))
             .expect("watchdog: spawn_and_wait did not return within 20s")
-            .expect("spawn_and_wait failed")
     }
 
     /// Returns a real completed exit status for termination-outcome tests.
@@ -4031,23 +4068,61 @@ jobs:
         assert_eq!(effects.paths, Vec::<String>::new());
     }
 
-    /// Hook handoff adoption pattern: with active global managed defaults, a
-    /// conversion without `ignore_defaults` is rejected (typed, no hook), while
-    /// the production pattern (pipes configured, then `ignore_defaults`, then
-    /// `try_into_std_for_spawn`) converts and fires the hook exactly once.
+    /// RAII restoration for process-global neotales-exec state installed by a
+    /// subprocess case: detaches the hook and restores the previous defaults on
+    /// drop, including panic paths.
+    #[cfg(any(unix, windows))]
+    struct GlobalStateGuard {
+        previous: neotales_exec::CommandDefaults,
+        handle: neotales_exec::LoggerHandle,
+    }
+
+    #[cfg(any(unix, windows))]
+    impl GlobalStateGuard {
+        fn install(defaults: neotales_exec::CommandDefaults) -> (Self, Arc<Mutex<Vec<String>>>) {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let seen_in_hook = Arc::clone(&seen);
+            let handle = neotales_exec::add_logger(move |view| {
+                seen_in_hook.lock().unwrap().push(format!(
+                    "{} {:?}",
+                    view.program.to_string_lossy(),
+                    view.args
+                ));
+            });
+            let previous = neotales_exec::set_defaults(defaults);
+            (Self { previous, handle }, seen)
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    impl Drop for GlobalStateGuard {
+        fn drop(&mut self) {
+            self.handle.detach();
+            neotales_exec::set_defaults(self.previous);
+        }
+    }
+
+    /// Whether this test binary was re-invoked as a global-state subprocess case
+    /// (custom args after `--` start with `case`).
+    #[cfg(any(unix, windows))]
+    fn has_case_arg() -> bool {
+        let argv: Vec<String> = std::env::args().collect();
+        argv.iter()
+            .position(|arg| arg == "--")
+            .is_some_and(|sep| argv.get(sep + 1).is_some_and(|arg| arg == "case"))
+    }
+
+    /// Subprocess case: conversion with active global defaults must be rejected
+    /// without `ignore_defaults` (typed, no hook) and accepted with it (hook
+    /// exactly once). Runs only as a re-invoked test binary (see parent test).
     #[cfg(any(unix, windows))]
     #[test]
-    fn conversion_ignores_active_global_defaults_and_fires_hook_once() {
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let seen_in_hook = Arc::clone(&seen);
-        let handle = neotales_exec::add_logger(move |view| {
-            seen_in_hook.lock().unwrap().push(format!(
-                "{} {:?}",
-                view.program.to_string_lossy(),
-                view.args
-            ));
-        });
-        let previous = neotales_exec::set_defaults(
+    #[ignore = "subprocess global-defaults case: spawn via current_exe --exact conversion_global_case_entry --ignored --nocapture -- case"]
+    fn conversion_global_case_entry() {
+        if !has_case_arg() {
+            return;
+        }
+        let (guard, seen) = GlobalStateGuard::install(
             neotales_exec::CommandDefaults::new()
                 .timeout(Duration::from_secs(60))
                 .isolate_process_tree(true),
@@ -4063,9 +4138,6 @@ jobs:
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .try_into_std_for_spawn();
-        neotales_exec::set_defaults(previous);
-        handle.detach();
-
         assert!(matches!(
             rejected,
             Err(neotales_exec::Error::UnsupportedConversion {
@@ -4091,29 +4163,22 @@ jobs:
             0,
             "rejected conversion fires no hook: {seen:?}"
         );
+        drop(seen);
+        drop(guard);
+        println!("GLOBAL-CONVERSION-CASE-OK");
     }
 
-    /// Windows wiring: `spawn_and_wait` conversion (with `ignore_defaults`)
-    /// fires a registered global hook exactly once even while active global
-    /// managed defaults are installed, and the task still runs.
+    /// Subprocess case (Windows wiring): `spawn_and_wait` conversion with
+    /// `ignore_defaults` fires a registered global hook exactly once even while
+    /// active global defaults are installed, and the task still runs.
     #[cfg(windows)]
     #[test]
-    fn spawn_and_wait_conversion_fires_hook_once_under_global_defaults() {
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let seen_in_hook = Arc::clone(&seen);
-        let handle = neotales_exec::add_logger(move |view| {
-            if view
-                .args
-                .iter()
-                .any(|arg| arg.to_string_lossy().contains("wiring-hook-token"))
-            {
-                seen_in_hook
-                    .lock()
-                    .unwrap()
-                    .push(view.program.to_string_lossy().into_owned());
-            }
-        });
-        let previous = neotales_exec::set_defaults(
+    #[ignore = "subprocess global-defaults case: spawn via current_exe --exact wiring_global_case_entry --ignored --nocapture -- case"]
+    fn wiring_global_case_entry() {
+        if !has_case_arg() {
+            return;
+        }
+        let (guard, seen) = GlobalStateGuard::install(
             neotales_exec::CommandDefaults::new().timeout(Duration::from_secs(60)),
         );
         let dir = tempfile::tempdir().unwrap();
@@ -4123,10 +4188,71 @@ jobs:
                 .current_dir(dir.path()),
         );
         let (status, _) = run_spawn_case(cmd, Some(10), &CancelWhen::Never);
-        neotales_exec::set_defaults(previous);
-        handle.detach();
         assert!(matches!(status, WaitStatus::Exited(0)));
-        assert_eq!(seen.lock().unwrap().as_slice(), ["cmd"]);
+        let seen = seen.lock().unwrap();
+        assert_eq!(
+            seen.iter()
+                .filter(|entry| entry.contains("wiring-hook-token"))
+                .count(),
+            1,
+            "wiring conversion fires the hook exactly once: {seen:?}"
+        );
+        drop(seen);
+        drop(guard);
+        println!("GLOBAL-WIRING-CASE-OK");
+    }
+
+    /// Runs one global-state subprocess case behind a bounded watchdog and
+    /// requires its success marker.
+    #[cfg(any(unix, windows))]
+    fn run_global_case_subprocess(entry: &str, marker: &str) {
+        let exe = std::env::current_exe().expect("current test exe");
+        let mut child = std::process::Command::new(exe)
+            .args(["--exact", entry, "--ignored", "--nocapture", "--", "case"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn global-state case subprocess");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if child.try_wait().expect("case subprocess poll").is_some() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                panic!("global-state case subprocess {entry} timed out");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let output = child.wait_with_output().expect("case subprocess output");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains(marker),
+            "global-state case {entry} failed (status {:?}): stdout={stdout} stderr={stderr}",
+            output.status
+        );
+    }
+
+    /// Hook/defaults conversion case, isolated in a subprocess so process-global
+    /// neotales-exec state never races other tests in this binary.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn conversion_global_defaults_isolated_in_subprocess() {
+        run_global_case_subprocess(
+            "executor::tests::conversion_global_case_entry",
+            "GLOBAL-CONVERSION-CASE-OK",
+        );
+    }
+
+    /// Windows wiring case, isolated in a subprocess (see conversion case).
+    #[cfg(windows)]
+    #[test]
+    fn spawn_and_wait_hook_global_defaults_isolated_in_subprocess() {
+        run_global_case_subprocess(
+            "executor::tests::wiring_global_case_entry",
+            "GLOBAL-WIRING-CASE-OK",
+        );
     }
 
     /// The bounded reap polls to completion or times out within the grace period.
@@ -4580,6 +4706,96 @@ jobs:
         );
         let pid = read_pid(&pid_path, Duration::from_secs(1)).expect("grandchild pid");
         assert_pid_dead(pid);
+    }
+
+    /// Real supervisor lifecycle with a shared blocking sink: the child emits an
+    /// accepted mask + secret (whose scrubbed write blocks inside the sink),
+    /// then an accepted line and a queued mask behind it. Timeout must revoke,
+    /// terminate the tree, and return a bounded VH610 (reader detached in the
+    /// admitted write); on release exactly that one scrubbed write completes
+    /// -- no flush, no queued line, no queued mask registration -- while the
+    /// accepted mask remains registered. The child itself must be dead.
+    #[cfg(windows)]
+    #[test]
+    fn windows_spawn_and_wait_blocked_sink_revokes_queued_mask() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_path = dir.path().join("grandchild.pid");
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let flushes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sink: vaelhearth_js::host::StreamSink = Arc::new(Mutex::new(TestWriter {
+            entered: entered_tx,
+            release: Some(release_rx),
+            calls: Arc::clone(&calls),
+            flushes: Arc::clone(&flushes),
+            short_first: false,
+            wrote_short: false,
+        }));
+        let redactor = SecretRedactor::new();
+        let exe = std::env::current_exe().expect("current test exe");
+        let cmd = command_with_parent_path(
+            neotales_exec::Command::new(exe)
+                .args([
+                    "--exact",
+                    "executor::tests::descendant_helper_entry",
+                    "--ignored",
+                    "--nocapture",
+                    "--",
+                    "emit-block",
+                    pid_path.as_os_str().to_str().expect("pid path utf8"),
+                    "30",
+                ])
+                .current_dir(dir.path()),
+        );
+        let (result_tx, result_rx) = mpsc::channel();
+        let started = Instant::now();
+        std::thread::spawn(move || {
+            let _ = result_tx.send(run_spawn_case_inner(
+                cmd,
+                Some(2),
+                &CancelWhen::Never,
+                Some(sink.clone()),
+                Some(sink),
+                redactor.clone(),
+            ));
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("writer entered admitted write");
+        let (result, effects) = result_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("supervisor returned boundedly");
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "blocked-sink supervision took too long: {:?}",
+            started.elapsed()
+        );
+        let err = result.expect_err("blocked reader must surface VH610");
+        assert!(err.contains("did not finish"), "{err}");
+        assert!(err.contains("in-flight"), "{err}");
+
+        let pid = read_pid(&pid_path, Duration::from_secs(1)).expect("descendant pid");
+        assert_pid_dead(pid);
+        // Accepted mask (before the blocking line) registered; queued mask behind
+        // the blocked write never interpreted.
+        assert!(
+            !redactor
+                .redact_text("x early-secret y")
+                .contains("early-secret")
+        );
+        assert_eq!(redactor.redact_text("queued-secret"), "queued-secret");
+        assert_eq!(
+            effects.lock().unwrap().masks,
+            vec!["early-secret".to_owned()]
+        );
+
+        release_tx.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(flushes.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1, "only the admitted write may run: {calls:?}");
+        assert_eq!(calls[0], b"[REDACTED]\n");
     }
 
     /// Normal leader exit still reports its own exit code.
