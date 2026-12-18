@@ -2162,7 +2162,7 @@ tasks:
     let started = Instant::now();
     // Retained through the liveness assertions below; dropping it at the end of
     // this test terminates the outer job (already empty on the success path).
-    let (_job_guard, timed) = run_vh_watchdog(root, &["--format", "json", "run", "quick_leader"]);
+    let (timed, _job_guard) = run_vh_watchdog(root, &["--format", "json", "run", "quick_leader"]);
     let elapsed = started.elapsed();
     assert!(!timed.status.success(), "quick_leader must fail");
     let stdout = String::from_utf8_lossy(&timed.stdout);
