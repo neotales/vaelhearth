@@ -4,8 +4,8 @@ name: Windows Repro (test-only)
 # branch and runs only for pushes to that branch, PRs targeting
 # `prototypes` from it, or manual dispatch. The five pre-existing e2e tests
 # run unchanged with continue-on-error, while the new Windows watchdog
-# tests (merged pinned f1d278c..fcdbd22, incl. the rs-exec Git pin and the
-# in-test descendant fixture) are targeted explicitly and gate the job:
+# tests (merged pinned f1d278c..e364178, incl. direct rs-exec Git pins and
+# the in-test descendant fixture) are targeted explicitly and gate the job:
 # if they fail to run or fail, the job fails after evidence upload. No
 # secrets, no writes beyond the runner workspace, permissions are
 # read-only, and every job is hard-capped by timeout-minutes. This workflow
@@ -173,14 +173,14 @@ jobs:
         continue-on-error: true
         shell: pwsh
         run: |
-          cargo test --locked -p vhearth --test e2e_tasks_runners --target ${{ matrix.target }} -- e2e_timeout_leader_exit_descendant_terminated e2e_cancellation_suppresses_incomplete_capture --exact --nocapture --test-threads=1
+          cargo test --locked -p vhearth --test e2e_tasks_runners --target ${{ matrix.target }} -- e2e_timeout_leader_exit_descendant_terminated e2e_cancellation_suppresses_incomplete_capture e2e_success_stream_and_file_effects_ingested --exact --nocapture --test-threads=1
 
       - name: Run runtime watchdog unit tests (targeted)
         id: watchdog_unit
         continue-on-error: true
         shell: pwsh
         run: |
-          cargo test --locked -p vaelhearth-runtime --lib --target ${{ matrix.target }} -- windows_timeout_terminates_grandchild_holding_pipes windows_cancellation_terminates_grandchild_holding_pipes windows_leader_exit_first_deadline_terminates_descendant supervised_child_reports_leader_exit_code termination_failure_returns_diagnostic reap_bounded_times_out_and_succeeds await_readers_times_out_on_blocked_reader await_readers_joins_finished_readers gate_revocation_blocks_new_admission_during_blocked_write gate_delivery_contention_expires_without_write gated_reader_eof_oversize_and_closed reader_failure_reports_panic_and_closed --nocapture --test-threads=1
+          cargo test --locked -p vaelhearth-runtime --lib --target ${{ matrix.target }} -- windows_timeout_terminates_grandchild_holding_pipes windows_cancellation_terminates_grandchild_holding_pipes windows_leader_exit_first_deadline_terminates_descendant supervised_child_reports_leader_exit_code termination_failure_returns_diagnostic reap_bounded_times_out_and_succeeds await_readers_times_out_on_blocked_reader await_readers_joins_finished_readers gate_revocation_blocks_new_admission_during_blocked_write gate_delivery_contention_expires_without_write gated_reader_eof_oversize_and_closed reader_failure_reports_panic_and_closed windows_blocked_sink_timeout_revokes_queued_mask windows_blocked_sink_cancellation_revokes_queued_mask emit_block_success_control_ingests_effects conversion_global_defaults_isolated_in_subprocess spawn_and_wait_hook_global_defaults_isolated_in_subprocess --nocapture --test-threads=1
 
       - name: Run the five existing failing e2e tests (unchanged)
         id: existing_e2e
