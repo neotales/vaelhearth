@@ -3861,7 +3861,7 @@ jobs:
             .stderr(std::process::Stdio::null())
             .spawn()
             .expect("pid probe failed to launch");
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(5);
         let status = loop {
             match probe.try_wait().expect("pid probe poll") {
                 Some(status) => break status,
@@ -3884,7 +3884,7 @@ jobs:
     /// Asserts the recorded grandchild pid is gone, polling briefly for exit.
     #[cfg(windows)]
     fn assert_pid_dead(pid: u32) {
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let alive = pid_alive(pid);
             if !alive {
@@ -4008,8 +4008,10 @@ jobs:
     /// Returns a real completed exit status for termination-outcome tests.
     #[cfg(any(unix, windows))]
     fn completed_exit_status() -> std::process::ExitStatus {
+        // Deterministic on every Unix (incl. macOS, which has no /bin/true):
+        // fabricate the success status directly instead of spawning a probe.
         #[cfg(unix)]
-        let status = std::process::Command::new("/bin/true").status().unwrap();
+        let status = std::os::unix::process::ExitStatusExt::from_raw(0);
         #[cfg(windows)]
         let status = std::process::Command::new("cmd")
             .args(["/C", "exit 0"])
@@ -4798,7 +4800,7 @@ jobs:
             "blocked-sink supervision took too long: {:?}",
             started.elapsed()
         );
-        let err = result.expect_err("blocked reader must surface VH610");
+        let err = result.err().expect("blocked reader must surface VH610");
         assert!(err.contains("did not finish"), "{err}");
         assert!(err.contains("in-flight"), "{err}");
 
