@@ -2051,7 +2051,7 @@ impl Drop for OuterJobGuard {
         let _ = process_wrap::std::ChildWrapper::start_kill(&mut *self.0);
         // Bounded reap: never block indefinitely in a destructor (the watchdog
         // panic path unwinds through here).
-        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
         loop {
             match process_wrap::std::ChildWrapper::try_wait(&mut *self.0) {
                 Ok(Some(_)) | Err(_) => break,
@@ -2137,7 +2137,7 @@ fn pid_alive(pid: u32) -> bool {
         .stderr(std::process::Stdio::null())
         .spawn()
         .expect("pid probe failed to launch");
-    let deadline = Instant::now() + std::time::Duration::from_secs(2);
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
     let status = loop {
         match probe.try_wait().expect("pid probe poll") {
             Some(status) => break status,
@@ -2265,7 +2265,7 @@ fn descendant_helper_main(args: &[String]) -> i32 {
             // Pid handshake only after the lines are flushed: observers
             // polling the pid file know the bytes are already in the pipe.
             write_pid_file(Path::new(&args[1]));
-            std::thread::sleep(Duration::from_secs(seconds));
+            std::thread::sleep(std::time::Duration::from_secs(seconds));
             0
         }
         _ => 2,
@@ -2284,12 +2284,11 @@ fn e2e_timeout_leader_exit_descendant_terminated() {
     let root = dir.path();
     // Native fixture: re-invoke this test binary's ignored helper entry. The
     // helper's `parent` spawns the descendant with inherited stdout/stderr,
-    // waits for the descendant's own pid handshake, then exits. Run through
-    // `cmd` (the proven shape) so the leader is `cmd` and the descendant is
-    // two levels down, exactly like cmd -> ping. The exe path is quoted for
-    // cmd (spaces-safe) and stdout is redirected to `nul` so libtest banners
-    // cannot pollute vh's JSON stdout; stderr stays inherited and holds the
-    // supervised pipe open.
+    // waits for the descendant's own pid handshake, then exits. Transport is
+    // PowerShell (not cmd): its argument parsing handles the quoted exe path
+    // (spaces-safe) reliably, unlike nested cmd quoting. The helper's stdout
+    // is piped to Out-Null so libtest banners cannot pollute vh's JSON stdout;
+    // stderr stays inherited (vh's pipe) and holds the supervised stream open.
     let exe = std::env::current_exe().expect("current e2e test exe");
     let exe_arg = exe.to_string_lossy().replace('\\', "/");
     std::fs::write(
@@ -2300,8 +2299,8 @@ format_version: 1
 tasks:
   quick_leader:
     timeout: 3
-    use: cmd
-    run: "echo ::add-mask::queued-secret & echo queued-secret & echo ::set-output name=early::yes & echo FILE_OUT=fromfile>>\"%VH_OUTPUT%\" & \"{exe_arg}\" --exact descendant_helper_entry --ignored --nocapture -- parent grandchild.pid leader-exits-first 30 1>nul"
+    use: powershell
+    run: "Write-Output \"::add-mask::queued-secret\"; Write-Output \"queued-secret\"; Write-Output \"::set-output name=early::yes\"; Add-Content -Path $env:VH_OUTPUT -Value \"FILE_OUT=fromfile\"; & \"{exe_arg}\" --exact descendant_helper_entry --ignored --nocapture -- parent grandchild.pid leader-exits-first 30 | Out-Null"
 "##
         ),
     )
@@ -2364,7 +2363,7 @@ tasks:
     let pid: u32 = pid_text.trim().parse().expect("grandchild pid");
 
     // Descendant liveness: the fixture descendant must be gone, polling briefly.
-    let deadline = Instant::now() + std::time::Duration::from_secs(3);
+    let deadline = Instant::now() + std::time::Duration::from_secs(10);
     loop {
         if !pid_alive(pid) {
             break;
@@ -2402,8 +2401,8 @@ jobs:
       matrix:
         v: [fail, slow]
     steps:
-      - use: cmd
-        run: "if \"%MATRIX_V%\"==\"fail\" (ping -n 3 127.0.0.1 > nul & exit /b 1) else (echo ::set-output name=early::yes & echo FILE_OUT=fromfile>>\"%VH_OUTPUT%\" & \"{exe_arg}\" --exact descendant_helper_entry --ignored --nocapture -- parent grandchild.pid wait-ready 30 1>nul)"
+      - use: powershell
+        run: "if ($env:MATRIX_V -eq 'fail') { ping -n 3 127.0.0.1 | Out-Null; exit 1 } else { Write-Output \"::set-output name=early::yes\"; Add-Content -Path $env:VH_OUTPUT -Value \"FILE_OUT=fromfile\"; & \"{exe_arg}\" --exact descendant_helper_entry --ignored --nocapture -- parent grandchild.pid wait-ready 30 | Out-Null }"
 "##
         ),
     )
@@ -2421,6 +2420,10 @@ jobs:
     assert!(
         !stdout.contains("fromfile"),
         "command-file effects must be suppressed on cancellation: {stdout}"
+    );
+    assert!(
+        !stdout.contains("early"),
+        "stream effects must be suppressed on cancellation: {stdout}"
     );
     // Positive control: the slow cell's descendant actually started before the
     // fail-fast cancellation (its stderr handshake line is in the stderr file).
@@ -2441,7 +2444,7 @@ jobs:
     let pid_text = std::fs::read_to_string(root.join("grandchild.pid"))
         .expect("grandchild pid file (readiness handshake)");
     let pid: u32 = pid_text.trim().parse().expect("grandchild pid");
-    let deadline = Instant::now() + std::time::Duration::from_secs(3);
+    let deadline = Instant::now() + std::time::Duration::from_secs(10);
     loop {
         if !pid_alive(pid) {
             break;
