@@ -4744,6 +4744,7 @@ jobs:
     /// or registering anything. Cancellation fires only after the child's pid
     /// handshake, which it writes after flushing all lines.
     #[cfg(windows)]
+    #[allow(clippy::too_many_lines)] // shared timeout/cancellation lifecycle case
     fn run_blocked_sink_case(cancel: bool) {
         let dir = tempfile::tempdir().unwrap();
         let pid_path = dir.path().join("grandchild.pid");
@@ -4797,9 +4798,22 @@ jobs:
         entered_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("writer entered sentinel write");
+        // Flush counter at the entered handshake: the two libtest banner lines
+        // (blank + "running 1 test") were delivered and flushed before the
+        // sentinel blocked. Everything after this point must not flush again.
+        let flushes_at_entered = flushes.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            flushes_at_entered, 2,
+            "banner lines flush before the sentinel blocks"
+        );
         let (result, effects) = result_rx
             .recv_timeout(Duration::from_secs(10))
             .expect("supervisor returned boundedly");
+        assert_eq!(
+            flushes.load(std::sync::atomic::Ordering::SeqCst),
+            flushes_at_entered,
+            "no flush while revoked and blocked"
+        );
         assert!(
             started.elapsed() < Duration::from_secs(8),
             "blocked-sink supervision took too long: {:?}",
@@ -4823,8 +4837,31 @@ jobs:
         );
 
         release_tx.send(()).unwrap();
+        // Deterministic worker exit: the admitted sentinel write records its
+        // call after release, then the reader must observe the closed gate on
+        // the flush admission and exit without flushing or reading further.
+        let sentinel_deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|call| call == b"[REDACTED]\n")
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < sentinel_deadline,
+                "sentinel write never completed after release"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
         std::thread::sleep(Duration::from_millis(300));
-        assert_eq!(flushes.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(
+            flushes.load(std::sync::atomic::Ordering::SeqCst),
+            flushes_at_entered,
+            "no flush after revocation"
+        );
         let calls = calls.lock().unwrap();
         assert_eq!(
             calls.iter().filter(|call| *call == b"[REDACTED]\n").count(),
