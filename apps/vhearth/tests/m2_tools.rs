@@ -18,14 +18,49 @@ fn run_vh(cwd: &Path, data: &Path, args: &[&str]) -> Output {
         .unwrap()
 }
 
-/// Platform member/destination name for a logical binary: a real native `.exe`
-/// on Windows (compiled below), the bare name elsewhere.
-fn platform_bin_name(bin: &str) -> String {
-    if cfg!(windows) {
-        format!("{bin}.exe")
-    } else {
-        bin.to_owned()
-    }
+/// Writes a single-member tar.gz tool archive and returns its path + sha256.
+fn write_tool_archive(
+    dir: &Path,
+    filename: &str,
+    member: &str,
+    payload: &[u8],
+) -> (PathBuf, String) {
+    let archive_path = dir.join(filename);
+    let file = std::fs::File::create(&archive_path).unwrap();
+    let enc = GzEncoder::new(file, Compression::default());
+    let mut builder = tar::Builder::new(enc);
+    let mut header = tar::Header::new_gnu();
+    header.set_size(payload.len() as u64);
+    header.set_mode(0o755);
+    header.set_cksum();
+    builder.append_data(&mut header, member, payload).unwrap();
+    builder.finish().unwrap();
+    let enc = builder.into_inner().unwrap();
+    enc.finish().unwrap();
+    let bytes = std::fs::read(&archive_path).unwrap();
+    let sha = hex::encode(Sha256::digest(&bytes));
+    (archive_path, sha)
+}
+
+/// Compiles a tiny native fixture executable printing `output_msg` (the real
+/// PE payload for Windows archives; rustc is available wherever cargo runs).
+#[cfg(windows)]
+fn compile_fixture_exe(dir: &Path, bin_name: &str, output_msg: &str) -> Vec<u8> {
+    let src = dir.join(format!("{bin_name}-fixture.rs"));
+    std::fs::write(
+        &src,
+        format!("fn main() {{ println!(\"{output_msg}\"); }}\n"),
+    )
+    .unwrap();
+    let exe_path = dir.join(format!("{bin_name}.exe"));
+    let status = Command::new("rustc")
+        .arg(&src)
+        .arg("-o")
+        .arg(&exe_path)
+        .status()
+        .expect("rustc to compile the windows fixture exe");
+    assert!(status.success(), "rustc fixture compile failed");
+    std::fs::read(&exe_path).unwrap()
 }
 
 fn create_tool_archive(
@@ -34,53 +69,17 @@ fn create_tool_archive(
     bin_name: &str,
     output_msg: &str,
 ) -> (PathBuf, String) {
-    let archive_path = dir.join(filename);
-    let file = std::fs::File::create(&archive_path).unwrap();
-    let enc = GzEncoder::new(file, Compression::default());
-    let mut builder = tar::Builder::new(enc);
-
     #[cfg(windows)]
-    let (member, payload) = {
-        // Realistic Windows fixture: an actual native PE executable compiled
-        // with rustc (available wherever cargo test runs), not a .cmd script.
-        // A bare-name selector matches `name.exe`; the installed destination
-        // keeps the suffix when binaries use the explicit platform name.
-        let src = dir.join(format!("{bin_name}-fixture.rs"));
-        std::fs::write(
-            &src,
-            format!("fn main() {{ println!(\"{output_msg}\"); }}\n"),
-        )
-        .unwrap();
-        let exe_path = dir.join(format!("{bin_name}.exe"));
-        let status = Command::new("rustc")
-            .arg(&src)
-            .arg("-o")
-            .arg(&exe_path)
-            .status()
-            .expect("rustc to compile the windows fixture exe");
-        assert!(status.success(), "rustc fixture compile failed");
-        (format!("{bin_name}.exe"), std::fs::read(&exe_path).unwrap())
-    };
+    let (member, payload) = (
+        format!("{bin_name}.exe"),
+        compile_fixture_exe(dir, bin_name, output_msg),
+    );
     #[cfg(not(windows))]
     let (member, payload) = (
         bin_name.to_owned(),
         format!("#!/bin/sh\necho {output_msg}\n").into_bytes(),
     );
-
-    let mut header = tar::Header::new_gnu();
-    header.set_size(payload.len() as u64);
-    header.set_mode(0o755);
-    header.set_cksum();
-    builder
-        .append_data(&mut header, member, payload.as_slice())
-        .unwrap();
-    builder.finish().unwrap();
-    let enc = builder.into_inner().unwrap();
-    enc.finish().unwrap();
-
-    let bytes = std::fs::read(&archive_path).unwrap();
-    let sha = hex::encode(Sha256::digest(&bytes));
-    (archive_path, sha)
+    write_tool_archive(dir, filename, &member, &payload)
 }
 
 #[test]
@@ -102,11 +101,10 @@ tools:
     version: 1.2.3
     url: {}
     sha256: "{}"
-    binaries: ["{}"]
+    binaries: ["greeter"]
 "#,
         serde_json::to_string(&archive.display().to_string()).unwrap(),
-        sha,
-        platform_bin_name("greeter")
+        sha
     );
     std::fs::write(dir.path().join("vaelenv.yaml"), manifest).unwrap();
 
@@ -259,7 +257,7 @@ tasks:
         version: "0.2.0",
         url: {},
         sha256: "{}",
-        binaries: ["{}"],
+        binaries: ["mybin"],
       }});
       const resolved = whichTool("mybin");
       if (!status.installed || !resolved) {{
@@ -269,8 +267,7 @@ tasks:
       writeTextFile("tool-out.txt", out.text().trim());
 "#,
         serde_json::to_string(&archive.display().to_string()).unwrap(),
-        sha,
-        platform_bin_name("mybin")
+        sha
     );
     std::fs::write(dir.path().join("vaelenv.yaml"), manifest).unwrap();
 
@@ -282,7 +279,6 @@ tasks:
     );
 
     let archive_str = archive.display().to_string();
-    let self_bin = platform_bin_name("mybin");
     let self_use = run_vh(
         dir.path(),
         data.path(),
@@ -297,7 +293,7 @@ tasks:
             "--sha256",
             &sha,
             "--bin",
-            &self_bin,
+            "mybin",
         ],
     );
     assert!(
@@ -464,8 +460,7 @@ fn cross_platform_targets_os_skip_raw_and_aqua_local_registry() {
     std::fs::write(
         dir.path().join("aqua-reg/pkgs/acme/acme-cli/registry.yaml"),
         format!(
-            "packages:\n  - type: http\n    repo_owner: acme\n    repo_name: acme-cli\n    url: \"{aqua_file_url}\"\n    format: tar.gz\n    files:\n      - name: {}\n",
-            platform_bin_name("acme-cli")
+            "packages:\n  - type: http\n    repo_owner: acme\n    repo_name: acme-cli\n    url: \"{aqua_file_url}\"\n    format: tar.gz\n    files:\n      - name: acme-cli\n",
         ),
     )
     .unwrap();
@@ -552,12 +547,11 @@ export default defineConfig({{
       apiBase: "{api_base}",
       libc: "musl",
       exclude: ["*gnu*"],
-      binaries: ["{bin}"],
+      binaries: ["hello"],
     }},
   ],
 }});
-"#,
-            bin = platform_bin_name("hello")
+"#
         ),
     )
     .unwrap();
@@ -613,18 +607,16 @@ fn multicall_shims_and_shell_hook_switch_paths_without_pollution() {
     std::fs::write(
         proj_a.join("vaelenv.yaml"),
         format!(
-            "format_version: 1\ntools:\n  - id: shimtool\n    version: \"1.0.0\"\n    url: {}\n    sha256: \"{sha_a}\"\n    binaries: [{bin}]\n",
+            "format_version: 1\ntools:\n  - id: shimtool\n    version: \"1.0.0\"\n    url: {}\n    sha256: \"{sha_a}\"\n    binaries: [shimtool]\n",
             serde_json::to_string(&arch_a.display().to_string()).unwrap(),
-            bin = platform_bin_name("shimtool")
         ),
     )
     .unwrap();
     std::fs::write(
         proj_b.join("vaelenv.yaml"),
         format!(
-            "format_version: 1\ntools:\n  - id: shimtool\n    version: \"2.0.0\"\n    url: {}\n    sha256: \"{sha_b}\"\n    binaries: [{bin}]\n",
+            "format_version: 1\ntools:\n  - id: shimtool\n    version: \"2.0.0\"\n    url: {}\n    sha256: \"{sha_b}\"\n    binaries: [shimtool]\n",
             serde_json::to_string(&arch_b.display().to_string()).unwrap(),
-            bin = platform_bin_name("shimtool")
         ),
     )
     .unwrap();
@@ -699,4 +691,65 @@ fn multicall_shims_and_shell_hook_switch_paths_without_pollution() {
     let leave_str = String::from_utf8_lossy(&leave.stdout);
     assert!(leave_str.contains("unset __VH_PREV_TOOL_PATHS"));
     assert!(!leave_str.contains("1.0.0/bin"));
+}
+
+/// Windows destination controls for the implicit-bare-selector fix: explicit
+/// `.exe` destinations stay exact (no double suffix), explicit `src:dest`
+/// remains exact, and a genuinely extensionless member installs extensionless.
+/// (The bare-name + `.exe`-member path itself is exercised by the lifecycle,
+/// JS/self-use, aqua, GitHub, and multicall tests above.)
+#[cfg(windows)]
+#[test]
+fn windows_explicit_and_noextension_destinations_preserved() {
+    let fixture_dir = tempfile::tempdir().unwrap();
+    let exe_bytes = compile_fixture_exe(fixture_dir.path(), "toolsvc", "ok-toolsvc");
+
+    // (tool id, archive member, binaries spec, installed dest basename, exec name)
+    let cases: [(&str, &str, &str, &str, Option<&str>); 3] = [
+        (
+            "toolsvc",
+            "toolsvc.exe",
+            "toolsvc.exe",
+            "toolsvc.exe",
+            Some("toolsvc"),
+        ),
+        ("plainbin", "plainbin", "plainbin", "plainbin", None),
+        (
+            "toolsvc",
+            "toolsvc.exe",
+            "toolsvc.exe:renamed.exe",
+            "renamed.exe",
+            Some("renamed"),
+        ),
+    ];
+    for (id, member, spec, dest_name, exec_name) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let (archive, sha) = write_tool_archive(dir.path(), "payload.tar.gz", member, &exe_bytes);
+        let manifest = format!(
+            "format_version: 1\ntools:\n  - id: {id}\n    version: \"1.0.0\"\n    url: {}\n    sha256: \"{sha}\"\n    binaries: [\"{spec}\"]\n",
+            serde_json::to_string(&archive.display().to_string()).unwrap()
+        );
+        std::fs::write(dir.path().join("vaelenv.yaml"), manifest).unwrap();
+        let install = run_vh(dir.path(), data.path(), &["tool", "install"]);
+        assert!(
+            install.status.success(),
+            "install {spec} failed: {install:?}"
+        );
+        let dest = data
+            .path()
+            .join(format!("tools/{id}/1.0.0/bin/{dest_name}"));
+        assert!(dest.is_file(), "expected installed destination {dest:?}");
+        if let Some(exec_name) = exec_name {
+            let exec_out = run_vh(dir.path(), data.path(), &["exec", "--", exec_name]);
+            assert!(
+                exec_out.status.success(),
+                "exec {exec_name} failed: {exec_out:?}"
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&exec_out.stdout).trim(),
+                "ok-toolsvc"
+            );
+        }
+    }
 }
