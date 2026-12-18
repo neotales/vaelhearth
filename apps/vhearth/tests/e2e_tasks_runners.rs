@@ -2168,9 +2168,10 @@ fn assert_witness_dead(witness: &Path) {
 /// Deterministic descendant fixture entry, run by re-invoking this test binary
 /// (`current_exe --exact descendant_helper_entry --ignored --nocapture --
 /// <role args>`): no shipped fixture binary exists. The entry exits the process
-/// directly so libtest prints no epilogue; stdout is redirected to `nul` by the
-/// invoking `cmd` script, so libtest banners cannot pollute `vh` JSON output,
-/// while stderr stays inherited and holds the supervised pipe open.
+/// directly so libtest prints no epilogue. Banner lines pass through as
+/// ordinary output; public assertions key on specific markers/JSON substrings,
+/// so banners cannot false-pass them. Stdout/stderr stay inherited and hold
+/// the supervised pipes open until the descendant exits.
 #[cfg(windows)]
 #[test]
 #[ignore = "descendant fixture helper: spawn via current_exe with --exact descendant_helper_entry --ignored --nocapture -- <role args>"]
@@ -2188,42 +2189,154 @@ fn descendant_helper_entry() {
 
 #[cfg(windows)]
 #[allow(clippy::zombie_processes)] // leader-exits-first intentionally leaves the descendant running
+#[cfg(windows)]
+fn descendant_write_pid_file(path: &Path) {
+    use std::io::Write as _;
+
+    let mut file = std::fs::File::create(path).expect("create pid file");
+    let _ = writeln!(file, "{}", std::process::id());
+    let _ = file.sync_all();
+}
+
+/// Creates the witness file and locks it exclusively; the returned handle is
+/// held until this process dies, releasing the lock.
+#[cfg(windows)]
+fn descendant_lock_witness(path: &Path) -> std::fs::File {
+    let file = std::fs::File::create(path).expect("create witness file");
+    file.try_lock().expect("descendant witness lock");
+    file
+}
+
+#[cfg(windows)]
+fn descendant_wait_pid_handshake(path: &Path) -> bool {
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if let Ok(text) = std::fs::read_to_string(path)
+            && text.trim().parse::<u32>().is_ok()
+        {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// Emits the ordered workflow proof sequence on stdout: mask, secret,
+/// set-output, a real `VH_OUTPUT` command-file append, then the marker —
+/// all flushed, so same-stream reader interpretation is ordered.
+#[cfg(windows)]
+fn emit_workflow_lines() {
+    use std::io::Write as _;
+
+    let mut stdout = std::io::stdout().lock();
+    for line in [
+        "::add-mask::queued-secret",
+        "queued-secret",
+        "::set-output name=early::yes",
+    ] {
+        let _ = writeln!(stdout, "{line}");
+        let _ = stdout.flush();
+    }
+    drop(stdout);
+    if let Ok(vh_output) = std::env::var("VH_OUTPUT") {
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&vh_output)
+            .expect("open VH_OUTPUT");
+        let _ = writeln!(file, "FILE_OUT=fromfile");
+        let _ = file.sync_all();
+    }
+    let mut stdout = std::io::stdout().lock();
+    let _ = writeln!(stdout, "pre-cutoff-marker");
+    let _ = stdout.flush();
+}
+
+/// Spawns the descendant role with inherited stdout/stderr (the pipes the
+/// supervisor captures); the descendant locks its witness and writes the pid
+/// handshake itself.
+#[cfg(windows)]
+#[cfg(windows)]
+fn spawn_descendant_helper(
+    pid_arg: &str,
+    witness_arg: &str,
+    seconds_arg: &str,
+) -> std::process::Child {
+    let exe = std::env::current_exe().expect("current exe");
+    Command::new(exe)
+        .args([
+            "--exact",
+            "descendant_helper_entry",
+            "--ignored",
+            "--nocapture",
+            "--",
+            "descendant",
+            pid_arg,
+            witness_arg,
+            seconds_arg,
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit())
+        .spawn()
+        .expect("spawn descendant helper")
+}
+
+#[cfg(windows)]
+#[allow(clippy::zombie_processes)] // leader-exits-first intentionally leaves the descendant running
+fn emit_and_descend_main(args: &[String]) -> i32 {
+    emit_workflow_lines();
+    let mut descendant = spawn_descendant_helper(&args[1], &args[2], &args[4]);
+    if !descendant_wait_pid_handshake(Path::new(&args[1])) {
+        let _ = descendant.kill();
+        return 2;
+    }
+    match args[3].as_str() {
+        "wait-ready" => descendant
+            .wait()
+            .map_or(1, |status| status.code().unwrap_or(1)),
+        "leader-exits-first" => 0,
+        _ => 2,
+    }
+}
+
+#[cfg(windows)]
+#[allow(clippy::zombie_processes)] // handshake-failure paths kill but do not wait; descendant outlives leader by design
+fn cell_main(args: &[String]) -> i32 {
+    if std::env::var("MATRIX_V").is_ok_and(|value| value == "fail") {
+        // Synchronised fail-fast trigger: fail only after the slow cell's
+        // descendant handshake is visible, then ~1s later.
+        if !descendant_wait_pid_handshake(Path::new(&args[1])) {
+            return 2;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        1
+    } else {
+        emit_workflow_lines();
+        let mut descendant = spawn_descendant_helper(&args[1], &args[2], &args[3]);
+        if !descendant_wait_pid_handshake(Path::new(&args[1])) {
+            let _ = descendant.kill();
+            return 2;
+        }
+        descendant
+            .wait()
+            .map_or(1, |status| status.code().unwrap_or(1))
+    }
+}
+
+#[cfg(windows)]
+#[allow(clippy::zombie_processes)] // leader-exits-first intentionally leaves the descendant running
 fn descendant_helper_main(args: &[String]) -> i32 {
     use std::io::Write as _;
 
-    fn write_pid_file(path: &Path) {
-        let mut file = std::fs::File::create(path).expect("create pid file");
-        let _ = writeln!(file, "{}", std::process::id());
-        let _ = file.sync_all();
-    }
-    /// Creates the witness file and locks it exclusively; the returned
-    /// handle is held until this process dies, releasing the lock.
-    fn lock_witness(path: &Path) -> std::fs::File {
-        let file = std::fs::File::create(path).expect("create witness file");
-        file.try_lock().expect("descendant witness lock");
-        file
-    }
-    fn wait_pid_handshake(path: &Path) -> bool {
-        let deadline = Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            if let Ok(text) = std::fs::read_to_string(path)
-                && text.trim().parse::<u32>().is_ok()
-            {
-                return true;
-            }
-            if Instant::now() >= deadline {
-                return false;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-    }
     match args.first().map(String::as_str) {
         Some("descendant") if args.len() == 4 => {
             let Ok(seconds) = args[3].parse::<u64>() else {
                 return 2;
             };
-            let _witness = lock_witness(Path::new(&args[2]));
-            write_pid_file(Path::new(&args[1]));
+            let _witness = descendant_lock_witness(Path::new(&args[2]));
+            descendant_write_pid_file(Path::new(&args[1]));
             let mut stdout = std::io::stdout().lock();
             let _ = writeln!(stdout, "descendant-ready {}", std::process::id());
             let _ = stdout.flush();
@@ -2240,25 +2353,8 @@ fn descendant_helper_main(args: &[String]) -> i32 {
             let pid_file = Path::new(&args[1]);
             let witness_file = pid_file.with_extension("witness");
             let witness_arg = witness_file.to_str().expect("witness path utf8");
-            let exe = std::env::current_exe().expect("current exe");
-            let mut descendant = Command::new(exe)
-                .args([
-                    "--exact",
-                    "descendant_helper_entry",
-                    "--ignored",
-                    "--nocapture",
-                    "--",
-                    "descendant",
-                    args[1].as_str(),
-                    witness_arg,
-                    args[3].as_str(),
-                ])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::inherit())
-                .stderr(std::process::Stdio::inherit())
-                .spawn()
-                .expect("spawn descendant helper");
-            if !wait_pid_handshake(pid_file) {
+            let mut descendant = spawn_descendant_helper(&args[1], witness_arg, &args[3]);
+            if !descendant_wait_pid_handshake(pid_file) {
                 let _ = descendant.kill();
                 return 2;
             }
@@ -2274,7 +2370,7 @@ fn descendant_helper_main(args: &[String]) -> i32 {
             let Ok(seconds) = args[3].parse::<u64>() else {
                 return 2;
             };
-            let _witness = lock_witness(Path::new(&args[2]));
+            let _witness = descendant_lock_witness(Path::new(&args[2]));
             let mut stdout = std::io::stdout().lock();
             let _ = writeln!(stdout, "::add-mask::early-secret");
             let _ = writeln!(stdout, "early-secret");
@@ -2284,11 +2380,45 @@ fn descendant_helper_main(args: &[String]) -> i32 {
             drop(stdout);
             // Pid handshake only after the lines are flushed: observers
             // polling the pid file know the bytes are already in the pipe.
-            write_pid_file(Path::new(&args[1]));
+            descendant_write_pid_file(Path::new(&args[1]));
             std::thread::sleep(std::time::Duration::from_secs(seconds));
             0
         }
+        Some("emit-only") if args.len() == 1 => {
+            emit_workflow_lines();
+            0
+        }
+        Some("emit-and-descend") if args.len() == 5 => emit_and_descend_main(args),
+        Some("cell") if args.len() == 4 => cell_main(args),
+        Some("touch") if args.len() == 2 => match std::fs::File::create(&args[1]) {
+            Ok(_) => 0,
+            Err(_) => 2,
+        },
         _ => 2,
+    }
+}
+
+/// Polls for the descendant pid handshake, asserting the witness is held live
+/// at readiness, and returns the observation instant. Bounded: panics if the
+/// handshake never appears within 15s.
+#[cfg(windows)]
+fn wait_for_descendant_ready(pid_path: &Path) -> Instant {
+    let deadline = Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        if let Ok(text) = std::fs::read_to_string(pid_path)
+            && text.trim().parse::<u32>().is_ok()
+        {
+            assert!(
+                witness_alive(&witness_path(pid_path)),
+                "descendant must hold its witness lock at readiness"
+            );
+            return Instant::now();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "descendant readiness (pid file) was never observed"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
     }
 }
 
@@ -2302,13 +2432,12 @@ fn descendant_helper_main(args: &[String]) -> i32 {
 fn e2e_timeout_leader_exit_descendant_terminated() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    // Native fixture: re-invoke this test binary's ignored helper entry. The
-    // helper's `parent` spawns the descendant with inherited stdout/stderr,
-    // waits for the descendant's own pid handshake, then exits. Transport is
-    // PowerShell (not cmd): its argument parsing handles the quoted exe path
-    // (spaces-safe) reliably, unlike nested cmd quoting. The helper's stdout
-    // is piped to Out-Null so libtest banners cannot pollute vh's JSON stdout;
-    // stderr stays inherited (vh's pipe) and holds the supervised stream open.
+    // Native fixture via vh raw argv (no shell, no PowerShell startup): the
+    // helper leader emits the ordered workflow lines + VH_OUTPUT append +
+    // marker itself, then spawns the descendant (inherited stdout/stderr,
+    // witness-locked, own pid handshake) and exits. Libtest banner lines from
+    // the re-invoked fixture pass through as ordinary output; assertions key
+    // on specific markers/JSON substrings, so banners cannot false-pass them.
     let exe = std::env::current_exe().expect("current e2e test exe");
     let exe_arg = exe.to_string_lossy().replace('\\', "/");
     std::fs::write(
@@ -2319,22 +2448,35 @@ format_version: 1
 tasks:
   quick_leader:
     timeout: 3
-    use: powershell
-    run: "Write-Output \"::add-mask::queued-secret\"; Write-Output \"queued-secret\"; Write-Output \"::set-output name=early::yes\"; Add-Content -Path $env:VH_OUTPUT -Value \"FILE_OUT=fromfile\"; Write-Output \"pre-cutoff-marker\"; & \"{exe_arg}\" --exact descendant_helper_entry --ignored --nocapture -- parent grandchild.pid leader-exits-first 30 | Out-Null"
+    use: raw
+    run: "\"{exe_arg}\" --exact descendant_helper_entry --ignored --nocapture -- emit-and-descend grandchild.pid grandchild.witness leader-exits-first 30"
   after:
     needs: [quick_leader]
     if: "always() && outputs.quick_leader.early == 'yes'"
-    use: powershell
-    run: "Set-Content -Path after-ran.txt -Value \"ran\""
+    use: raw
+    run: "\"{exe_arg}\" --exact descendant_helper_entry --ignored --nocapture -- touch after-ran.txt"
 "#
         ),
     )
     .unwrap();
 
     let started = Instant::now();
-    // Retained through the liveness assertions below; dropping it at the end of
-    // this test terminates the outer job (already empty on the success path).
-    let (timed, _job_guard) = run_vh_watchdog(root, &["--format", "json", "run", "after"]);
+    // Watchdog on its own thread so this thread can synchronise on the
+    // descendant pid handshake and prove the witness is held live before the
+    // deadline kills the tree; the guard is retained through assertions below.
+    let (result_tx, result_rx) = std::sync::mpsc::channel();
+    let watchdog_root = root.to_path_buf();
+    std::thread::spawn(move || {
+        let _ = result_tx.send(run_vh_watchdog(
+            &watchdog_root,
+            &["--format", "json", "run", "after"],
+        ));
+    });
+    let pid_path = root.join("grandchild.pid");
+    let _ready_at = wait_for_descendant_ready(&pid_path);
+    let (timed, _job_guard) = result_rx
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect("watchdog result for timeout case");
     let elapsed = started.elapsed();
     assert!(!timed.status.success(), "quick_leader must fail");
     let stdout = String::from_utf8_lossy(&timed.stdout);
@@ -2433,8 +2575,8 @@ jobs:
       matrix:
         v: [fail, slow]
     steps:
-      - use: powershell
-        run: "if ($env:MATRIX_V -eq 'fail') {{ $deadline = (Get-Date).AddSeconds(10); while ((-not (Test-Path grandchild.pid)) -and ((Get-Date) -lt $deadline)) {{ Start-Sleep -Milliseconds 50 }}; ping -n 2 127.0.0.1 | Out-Null; exit 1 }} else {{ Write-Output \"::set-output name=early::yes\"; Add-Content -Path $env:VH_OUTPUT -Value \"FILE_OUT=fromfile\"; Write-Output \"pre-cutoff-marker\"; & \"{exe_arg}\" --exact descendant_helper_entry --ignored --nocapture -- parent grandchild.pid wait-ready 30 | Out-Null }}"
+      - use: raw
+        run: "\"{exe_arg}\" --exact descendant_helper_entry --ignored --nocapture -- cell grandchild.pid grandchild.witness 30"
 "#
         ),
     )
@@ -2454,19 +2596,7 @@ jobs:
         ));
     });
     let pid_path = root.join("grandchild.pid");
-    let readiness_deadline = Instant::now() + std::time::Duration::from_secs(15);
-    let ready_at = loop {
-        if let Ok(text) = std::fs::read_to_string(&pid_path)
-            && text.trim().parse::<u32>().is_ok()
-        {
-            break Instant::now();
-        }
-        assert!(
-            Instant::now() < readiness_deadline,
-            "slow-cell readiness (pid file) was never observed"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(25));
-    };
+    let ready_at = wait_for_descendant_ready(&pid_path);
     let (timed, _job_guard) = result_rx
         .recv_timeout(std::time::Duration::from_secs(10))
         .expect("cancellation did not complete within 10s of readiness");
@@ -2526,18 +2656,22 @@ jobs:
 fn e2e_success_stream_and_file_effects_ingested() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    // Identical PowerShell transport to the matched timeout/cancellation
-    // tests (cmd redirection to a quoted VH_OUTPUT path fails on Windows):
-    // Add-Content proves real command-file ingestion on the success path.
+    // Identical native-helper transport to the matched timeout/cancellation
+    // tests (raw argv, no shell): the helper writes the mask/set-output lines,
+    // appends to the real VH_OUTPUT command file, then the ordered marker.
+    let exe = std::env::current_exe().expect("current e2e test exe");
+    let exe_arg = exe.to_string_lossy().replace('\\', "/");
     std::fs::write(
         root.join("vaelenv.yaml"),
-        r#"
+        format!(
+            r#"
 format_version: 1
 tasks:
   quick_success:
-    use: powershell
-    run: "Write-Output \"::add-mask::queued-secret\"; Write-Output \"queued-secret\"; Write-Output \"::set-output name=early::yes\"; Add-Content -Path $env:VH_OUTPUT -Value \"FILE_OUT=fromfile\"; Write-Output \"pre-cutoff-marker\""
-"#,
+    use: raw
+    run: "\"{exe_arg}\" --exact descendant_helper_entry --ignored --nocapture -- emit-only"
+"#
+        ),
     )
     .unwrap();
 
