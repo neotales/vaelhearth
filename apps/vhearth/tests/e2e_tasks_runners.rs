@@ -2035,3 +2035,35 @@ job("release", {
         "stable|false|stable|false"
     );
 }
+
+/// Regression (public task path, Windows): the leader `cmd` exits immediately
+/// while its background `ping` descendant keeps the captured stderr pipe open.
+/// The 1s task deadline must stay armed through stream EOF and terminate the
+/// descendant, so `vh` returns in ~1s instead of blocking until `ping` exits.
+#[cfg(windows)]
+#[test]
+fn e2e_timeout_leader_exit_descendant_terminated() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(
+        root.join("vaelenv.yaml"),
+        r#"
+format_version: 1
+tasks:
+  quick_leader:
+    timeout: 1
+    use: cmd
+    run: "start /b ping -n 11 127.0.0.1 > nul & exit /b 0"
+"#,
+    )
+    .unwrap();
+
+    let started = Instant::now();
+    let timed = run_vh(root, &["run", "quick_leader"], &[]);
+    assert!(!timed.status.success(), "quick_leader must time out");
+    assert!(
+        started.elapsed().as_secs() < 6,
+        "leader-exit drain took too long: {:?}",
+        started.elapsed()
+    );
+}
