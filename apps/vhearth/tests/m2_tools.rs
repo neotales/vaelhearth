@@ -63,6 +63,16 @@ fn compile_fixture_exe(dir: &Path, bin_name: &str, output_msg: &str) -> Vec<u8> 
     std::fs::read(&exe_path).unwrap()
 }
 
+/// Asserts the persisted receipt for `id@version` records exactly `expected`
+/// as its sole installed binary basename.
+fn assert_receipt_binaries(data: &Path, id: &str, version: &str, expected: &str) {
+    let receipt: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(data.join(format!("tools/{id}/{version}/receipt.json"))).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(receipt["binaries"], serde_json::json!([expected]));
+}
+
 fn create_tool_archive(
     dir: &Path,
     filename: &str,
@@ -80,6 +90,68 @@ fn create_tool_archive(
         format!("#!/bin/sh\necho {output_msg}\n").into_bytes(),
     );
     write_tool_archive(dir, filename, &member, &payload)
+}
+
+/// Asserts the persisted receipt/lock record the actual installed basename
+/// (greeter.exe on Windows for a bare declaration against a greeter.exe member,
+/// greeter elsewhere), that `which` reports it, and that same-version
+/// reinstall reuses the receipt with the tool staying callable.
+fn assert_greeter_installed_and_reusable(dir: &Path, data: &Path) {
+    // Persisted receipt and lock must record the actual installed basename:
+    // greeter.exe on Windows (bare declaration, .exe member), greeter elsewhere.
+    let expected_bin = if cfg!(windows) {
+        "greeter.exe"
+    } else {
+        "greeter"
+    };
+    assert_receipt_binaries(data, "greeter", "1.2.3", expected_bin);
+    let lock_body = std::fs::read_to_string(dir.join("vaelenv.lock")).unwrap();
+    assert!(
+        lock_body.contains(expected_bin),
+        "lock must record installed basename {expected_bin}: {lock_body}"
+    );
+
+    let which = run_vh(dir, data, &["tool", "which", "greeter"]);
+    assert!(which.status.success());
+    let which_text = String::from_utf8_lossy(&which.stdout);
+    assert!(
+        which_text.contains(expected_bin),
+        "which must report the installed basename: {which_text}"
+    );
+    #[cfg(windows)]
+    assert!(
+        which_text.trim().ends_with("greeter.exe"),
+        "which path must end in greeter.exe: {which_text}"
+    );
+
+    let where_out = run_vh(dir, data, &["tool", "where", "greeter"]);
+    assert!(where_out.status.success());
+    assert!(String::from_utf8_lossy(&where_out.stdout).contains("1.2.3"));
+
+    let exec_out = run_vh(dir, data, &["exec", "--", "greeter"]);
+    assert!(exec_out.status.success(), "exec failed: {exec_out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&exec_out.stdout).trim(),
+        "hello-from-greeter"
+    );
+
+    // Same-version reinstall reuses the receipt: basename persists and the
+    // tool stays callable without re-extraction.
+    let reinstall = run_vh(dir, data, &["tool", "install"]);
+    assert!(
+        reinstall.status.success(),
+        "reinstall failed: {reinstall:?}"
+    );
+    assert_receipt_binaries(data, "greeter", "1.2.3", expected_bin);
+    let exec_again = run_vh(dir, data, &["exec", "--", "greeter"]);
+    assert!(
+        exec_again.status.success(),
+        "exec after reuse failed: {exec_again:?}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&exec_again.stdout).trim(),
+        "hello-from-greeter"
+    );
 }
 
 #[test]
@@ -157,20 +229,7 @@ tools:
     let verify_json: Vec<serde_json::Value> = serde_json::from_slice(&verify.stdout).unwrap();
     assert_eq!(verify_json[0]["ok"], true);
 
-    let which = run_vh(dir.path(), data.path(), &["tool", "which", "greeter"]);
-    assert!(which.status.success());
-    assert!(String::from_utf8_lossy(&which.stdout).contains("greeter"));
-
-    let where_out = run_vh(dir.path(), data.path(), &["tool", "where", "greeter"]);
-    assert!(where_out.status.success());
-    assert!(String::from_utf8_lossy(&where_out.stdout).contains("1.2.3"));
-
-    let exec_out = run_vh(dir.path(), data.path(), &["exec", "--", "greeter"]);
-    assert!(exec_out.status.success(), "exec failed: {exec_out:?}");
-    assert_eq!(
-        String::from_utf8_lossy(&exec_out.stdout).trim(),
-        "hello-from-greeter"
-    );
+    assert_greeter_installed_and_reusable(dir.path(), data.path());
 
     assert!(
         run_vh(dir.path(), data.path(), &["tool", "remove", "greeter"])
@@ -693,6 +752,18 @@ fn multicall_shims_and_shell_hook_switch_paths_without_pollution() {
     assert!(!leave_str.contains("1.0.0/bin"));
 }
 
+/// (tool id, archive member, binaries spec, installed dest basename,
+/// forbidden sibling basename, exec name)
+#[cfg(windows)]
+type DestCase = (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    Option<&'static str>,
+    Option<&'static str>,
+);
+
 /// Windows destination controls for the implicit-bare-selector fix: explicit
 /// `.exe` destinations stay exact (no double suffix), explicit `src:dest`
 /// remains exact, and a genuinely extensionless member installs extensionless.
@@ -704,25 +775,38 @@ fn windows_explicit_and_noextension_destinations_preserved() {
     let fixture_dir = tempfile::tempdir().unwrap();
     let exe_bytes = compile_fixture_exe(fixture_dir.path(), "toolsvc", "ok-toolsvc");
 
-    // (tool id, archive member, binaries spec, installed dest basename, exec name)
-    let cases: [(&str, &str, &str, &str, Option<&str>); 3] = [
+    // (tool id, archive member, binaries spec, installed dest basename,
+    //  forbidden sibling basename, exec name)
+    let cases: [DestCase; 4] = [
         (
             "toolsvc",
             "toolsvc.exe",
             "toolsvc.exe",
             "toolsvc.exe",
+            None,
             Some("toolsvc"),
         ),
-        ("plainbin", "plainbin", "plainbin", "plainbin", None),
+        ("plainbin", "plainbin", "plainbin", "plainbin", None, None),
         (
             "toolsvc",
             "toolsvc.exe",
             "toolsvc.exe:renamed.exe",
             "renamed.exe",
+            None,
             Some("renamed"),
         ),
+        // Explicit extensionless destination stays exact: matching toolsvc.exe
+        // installs `renamed`, never `renamed.exe` (and is not executed here).
+        (
+            "toolsvc",
+            "toolsvc.exe",
+            "toolsvc:renamed",
+            "renamed",
+            Some("renamed.exe"),
+            None,
+        ),
     ];
-    for (id, member, spec, dest_name, exec_name) in cases {
+    for (id, member, spec, dest_name, absent_dest, exec_name) in cases {
         let dir = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
         let (archive, sha) = write_tool_archive(dir.path(), "payload.tar.gz", member, &exe_bytes);
@@ -740,6 +824,13 @@ fn windows_explicit_and_noextension_destinations_preserved() {
             .path()
             .join(format!("tools/{id}/1.0.0/bin/{dest_name}"));
         assert!(dest.is_file(), "expected installed destination {dest:?}");
+        if let Some(absent) = absent_dest {
+            let absent_path = dest.with_file_name(absent);
+            assert!(
+                !absent_path.exists(),
+                "exact destination must not gain a suffix: {absent_path:?} exists"
+            );
+        }
         if let Some(exec_name) = exec_name {
             let exec_out = run_vh(dir.path(), data.path(), &["exec", "--", exec_name]);
             assert!(
@@ -752,4 +843,93 @@ fn windows_explicit_and_noextension_destinations_preserved() {
             );
         }
     }
+}
+
+/// Stale-install repair (Windows, isolated fixture): an install made before
+/// the bare-selector fix has an extensionless `bin/greeter` and a receipt
+/// recording `binaries: ["greeter"]`. Ordinary same-version install reuses
+/// that receipt and does not repair it; the documented repair
+/// (`vh tool remove greeter` then install again) yields `bin/greeter.exe`,
+/// a receipt recording `greeter.exe`, and a callable tool.
+#[cfg(windows)]
+#[test]
+fn windows_stale_extensionless_install_repair_via_remove_and_reinstall() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let fixture_dir = tempfile::tempdir().unwrap();
+    let exe_bytes = compile_fixture_exe(fixture_dir.path(), "greeter", "hello-from-greeter");
+    let (archive, sha) = create_tool_archive(
+        dir.path(),
+        "greeter.tar.gz",
+        "greeter",
+        "hello-from-greeter",
+    );
+    let url = archive.display().to_string();
+    let manifest = format!(
+        "format_version: 1\ntools:\n  - id: greeter\n    version: \"1.2.3\"\n    url: {}\n    sha256: \"{sha}\"\n    binaries: [greeter]\n",
+        serde_json::to_string(&url).unwrap()
+    );
+    std::fs::write(dir.path().join("vaelenv.yaml"), manifest).unwrap();
+
+    // Seed the stale pre-fix install: extensionless binary + matching receipt.
+    let bin_dir = data.path().join("tools/greeter/1.2.3/bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::fs::write(bin_dir.join("greeter"), &exe_bytes).unwrap();
+    let stale_receipt = serde_json::json!({
+        "id": "greeter",
+        "version": "1.2.3",
+        "provider": "archive",
+        "target_triple": null,
+        "sha256": sha,
+        "source": url,
+        "bin_dir": bin_dir.display().to_string(),
+        "binaries": ["greeter"],
+        "pinned": true,
+        "target": "project",
+        "projects": [],
+    });
+    std::fs::write(
+        data.path().join("tools/greeter/1.2.3/receipt.json"),
+        serde_json::to_string_pretty(&stale_receipt).unwrap(),
+    )
+    .unwrap();
+
+    // Ordinary install reuses the stale receipt without repairing the name.
+    let install = run_vh(dir.path(), data.path(), &["tool", "install"]);
+    assert!(install.status.success(), "install failed: {install:?}");
+    assert!(bin_dir.join("greeter").is_file());
+    assert!(!bin_dir.join("greeter.exe").exists());
+
+    // Documented repair: remove this tool, then install again.
+    let remove = run_vh(dir.path(), data.path(), &["tool", "remove", "greeter"]);
+    assert!(remove.status.success(), "remove failed: {remove:?}");
+    assert!(
+        !data
+            .path()
+            .join("tools/greeter/1.2.3/receipt.json")
+            .exists(),
+        "remove must clear the stale receipt"
+    );
+    let reinstall = run_vh(dir.path(), data.path(), &["tool", "install"]);
+    assert!(
+        reinstall.status.success(),
+        "reinstall failed: {reinstall:?}"
+    );
+    assert!(bin_dir.join("greeter.exe").is_file());
+    assert!(!bin_dir.join("greeter").exists());
+    let receipt: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(data.path().join("tools/greeter/1.2.3/receipt.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(receipt["binaries"], serde_json::json!(["greeter.exe"]));
+
+    let exec_out = run_vh(dir.path(), data.path(), &["exec", "--", "greeter"]);
+    assert!(
+        exec_out.status.success(),
+        "exec after repair failed: {exec_out:?}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&exec_out.stdout).trim(),
+        "hello-from-greeter"
+    );
 }

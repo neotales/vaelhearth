@@ -63,6 +63,21 @@ export default defineConfig({
 - **`vh tool lock` / unlocked `vh tool install`:** Resolves matching releases/recipes, checks upstream `.sha256` / `checksums*.txt` release assets when present, or computes SHA-256 on the fly (Trust-On-First-Use) and pins exact versions + URLs + digests in `vaelenv.lock`.
 - **`vh tool install --locked`:** Refuses missing lock entries (`VH643`) or missing digests (`VH644`) and verifies exact SHA-256 (`VH646` on mismatch without leaving a receipt).
 
+### Windows bare binary names & repairing pre-fix installs
+
+Archive `binaries` entries without an explicit destination (for example `binaries: ["greeter"]`) select the archive member named `greeter` or, on Windows, `greeter.exe`, and install it under the member's actual basename — so a Windows archive member `greeter.exe` installs as `bin/greeter.exe` and is recorded that way in the receipt and lockfile. An explicit `src:dest` entry is always exact (including an intentionally extensionless `dest`), and an explicit extension in the destination is never doubled.
+
+Installations made before this behaviour was fixed may contain an extensionless `bin/<name>` file with a receipt recording `binaries: ["<name>"]`; a same-version `vh tool install` reuses that receipt and does **not** repair the name. Repair only the affected tool (from a project declaring it):
+
+```bash
+vh tool remove greeter
+vh tool install
+vh tool verify
+vh exec -- greeter
+```
+
+Reinstalling once per affected tool/version is enough — other projects referencing the same repaired receipt pick up the corrected basename on their next install. Do not delete the whole data home; removing one tool receipt/version is the supported repair.
+
 ### Aqua Recipe Resolution
 - Checks `registryPath` (local YAML file or directory tree `pkgs/<owner>/<repo>/registry.yaml`), then `$VAELHEARTH_CACHE_HOME/aqua-registry/<ref>/pkgs/<owner>/<repo>/registry.yaml`, then fetches on demand from `aquaproj/aqua-registry` (overridable via `VAELHEARTH_AQUA_REGISTRY_BASE`).
 - Evaluates Aqua `overrides`, `format_overrides`, `version_overrides`, `replacements`, `append_ext`, Go template vars, and `files` (`src` -> `name` mapping).
