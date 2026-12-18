@@ -107,15 +107,26 @@ impl ActionCommandFiles {
     }
 }
 
-/// Processes a single output line (with or without trailing newline): intercepts
-/// stdout `::command::` instructions and forwards all other lines after secret redaction.
-pub fn process_output_line(
+/// Disposition of one interpreted output line: either consumed as a workflow
+/// command already applied to effects/the redactor registry, or scrubbed bytes
+/// owned by the caller for delivery.
+pub(crate) enum OutputDisposition {
+    /// Workflow command applied; nothing to deliver.
+    Consumed,
+    /// Scrubbed bytes to deliver to the destination.
+    Deliver(Vec<u8>),
+}
+
+/// Interprets one output line (with or without trailing newline) without any
+/// delivery: intercepts stdout `::command::` instructions (registering masks on
+/// the shared redactor immediately) and scrubs all other lines, returning their
+/// bytes for the caller to deliver. No sink is touched here.
+pub(crate) fn interpret_output_line(
     line: &str,
     is_stderr: bool,
     effects: &Mutex<CommandEffects>,
     redactor: &SecretRedactor,
-    sink: Option<&StreamSink>,
-) {
+) -> OutputDisposition {
     if !is_stderr && let Some(cmd) = parse_workflow_command(line) {
         if let WorkflowCommand::AddMask(secret) = &cmd {
             redactor.register(secret);
@@ -135,22 +146,38 @@ pub fn process_output_line(
                 }
             }
         }
-        return;
+        return OutputDisposition::Consumed;
     }
 
-    let scrubbed = redactor.redact_text(line);
+    OutputDisposition::Deliver(redactor.redact_text(line).into_bytes())
+}
+
+/// Processes a single output line (with or without trailing newline): intercepts
+/// stdout `::command::` instructions and forwards all other lines after secret redaction.
+pub fn process_output_line(
+    line: &str,
+    is_stderr: bool,
+    effects: &Mutex<CommandEffects>,
+    redactor: &SecretRedactor,
+    sink: Option<&StreamSink>,
+) {
+    let OutputDisposition::Deliver(bytes) =
+        interpret_output_line(line, is_stderr, effects, redactor)
+    else {
+        return;
+    };
     if let Some(sink) = sink {
         if let Ok(mut guard) = sink.lock() {
-            let _ = guard.write_all(scrubbed.as_bytes());
+            let _ = guard.write_all(&bytes);
             let _ = guard.flush();
         }
     } else if is_stderr {
         let mut handle = std::io::stderr().lock();
-        let _ = handle.write_all(scrubbed.as_bytes());
+        let _ = handle.write_all(&bytes);
         let _ = handle.flush();
     } else {
         let mut handle = std::io::stdout().lock();
-        let _ = handle.write_all(scrubbed.as_bytes());
+        let _ = handle.write_all(&bytes);
         let _ = handle.flush();
     }
 }

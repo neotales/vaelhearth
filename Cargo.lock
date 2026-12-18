@@ -5295,6 +5295,7 @@ dependencies = [
  "indexmap",
  "neotales-age",
  "neotales-env",
+ "process-wrap",
  "serde",
  "serde_json",
  "sha2",
