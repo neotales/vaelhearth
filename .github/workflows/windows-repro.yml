@@ -1,0 +1,190 @@
+name: Windows Repro (test-only)
+
+# TEST-ONLY diagnostic workflow. Lives solely on the `windows-runner-repro`
+# branch and runs only for pushes to that branch, PRs targeting
+# `prototypes` from it, or manual dispatch. It is deliberately non-gating:
+# the job succeeds when evidence was captured; the existing e2e outcomes are
+# recorded as data (continue-on-error), never hidden. No secrets, no writes
+# beyond the runner workspace, permissions are read-only, and every job is
+# hard-capped by timeout-minutes. This workflow must not be merged as-is;
+# see /home/dev/work/.tmp/vaelhearth-win-debug/repro.md for findings.
+
+on:
+  push:
+    branches: [windows-runner-repro]
+  pull_request:
+    branches: [prototypes]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-repro-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  repro:
+    name: Windows repro (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      AWS_LC_SYS_PREBUILT_NASM: "1"
+      CARGO_TERM_COLOR: always
+      VJS_VERSION: "0.0.0-alpha.18"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows amd64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - name: Windows arm64
+            os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+
+    steps:
+      - name: Disable autocrlf (Windows)
+        shell: pwsh
+        run: git config --global core.autocrlf false
+
+      - name: Checkout repository and submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      # Existing pinned Windows setup, copied from .github/workflows/ci.yml
+      # (cmake discovery, and clang-cl for the arm64 target).
+      - name: Setup Windows native build prerequisites
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          function Add-ToolDirToPath([string]$DirPath) {
+            if ($DirPath -and (Test-Path $DirPath)) {
+              $DirPath | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+              $env:PATH = "$DirPath;$env:PATH"
+            }
+          }
+
+          if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) {
+            $cmakeCandidates = @(
+              "C:\Program Files\CMake\bin\cmake.exe"
+              Get-ChildItem -Path "C:\Program Files\Microsoft Visual Studio" -Filter "cmake.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName
+            ) | Where-Object { $_ -and (Test-Path $_) }
+            $cmakeBin = $cmakeCandidates | Select-Object -First 1
+            if ($cmakeBin) {
+              Add-ToolDirToPath (Split-Path $cmakeBin -Parent)
+            } elseif (Get-Command choco -ErrorAction SilentlyContinue) {
+              choco install cmake --installargs 'ADD_CMAKE_TO_PATH=System' -y
+              Add-ToolDirToPath "C:\Program Files\CMake\bin"
+            } elseif (Get-Command winget -ErrorAction SilentlyContinue) {
+              winget install --id Kitware.CMake --exact --accept-source-agreements --accept-package-agreements --silent
+              Add-ToolDirToPath "C:\Program Files\CMake\bin"
+            }
+          }
+          cmake --version
+
+          if ("${{ matrix.target }}" -eq "aarch64-pc-windows-msvc") {
+            $clangCl = Get-Command clang-cl -ErrorAction SilentlyContinue
+            if (-not $clangCl) {
+              $clangCandidates = @(
+                Get-ChildItem -Path "C:\Program Files\Microsoft Visual Studio" -Filter "clang-cl.exe" -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match 'Llvm\\ARM64\\bin|Llvm\\bin' } | Select-Object -ExpandProperty FullName
+                "C:\Program Files\LLVM\bin\clang-cl.exe"
+              ) | Where-Object { $_ -and (Test-Path $_) }
+              $foundClang = $clangCandidates | Select-Object -First 1
+              if (-not $foundClang) {
+                if (Get-Command winget -ErrorAction SilentlyContinue) {
+                  winget install --id LLVM.LLVM --exact --accept-source-agreements --accept-package-agreements --silent
+                } elseif (Get-Command choco -ErrorAction SilentlyContinue) {
+                  choco install llvm -y
+                }
+                $foundClang = @(
+                  "C:\Program Files\LLVM\bin\clang-cl.exe"
+                  Get-ChildItem -Path "C:\Program Files" -Filter "clang-cl.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName
+                ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+              }
+              if (-not $foundClang) {
+                throw "clang-cl.exe is required for aarch64-pc-windows-msvc builds"
+              }
+              Add-ToolDirToPath (Split-Path $foundClang -Parent)
+            }
+            clang-cl --version
+          }
+
+      - name: Install Rust toolchain (pinned, as in ci.yml)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+          components: rustfmt, clippy
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-repro-${{ matrix.target }}
+
+      # Pinned VaelJS (diagnostic harness runtime), SHA256-verified against
+      # the release SHA256SUMS.txt. No floating installers.
+      - name: Install pinned VaelJS
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $arch = if ("${{ matrix.target }}".StartsWith("aarch64")) { "arm64" } else { "amd64" }
+          $zip = "vjs-v$env:VJS_VERSION-windows-$arch.zip"
+          $base = "https://github.com/vaelworks/vaeljs/releases/download/v$env:VJS_VERSION"
+          Invoke-WebRequest "$base/$zip" -OutFile $zip
+          Invoke-WebRequest "$base/SHA256SUMS.txt" -OutFile SHA256SUMS.txt
+          $expected = (Select-String -Path SHA256SUMS.txt -Pattern ([regex]::Escape($zip)) | Select-Object -First 1).Line.Split()[0]
+          $actual = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected.ToLowerInvariant()) { throw "vjs zip SHA256 mismatch: expected $expected got $actual" }
+          $dest = Join-Path $PWD ".tools\vjs-$env:VJS_VERSION-$arch"
+          Expand-Archive $zip -DestinationPath $dest -Force
+          $vjsExe = Get-ChildItem -Path $dest -Filter "vjs.exe" -Recurse | Select-Object -First 1
+          if (-not $vjsExe) { throw "vjs.exe not found in $zip" }
+          (Split-Path $vjsExe.FullName -Parent) | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $ver = & $vjsExe.FullName --version
+          Write-Host "vjs: $ver"
+          if ($ver -notmatch [regex]::Escape($env:VJS_VERSION)) { throw "unexpected vjs version: $ver" }
+
+      - name: Build vh (debug, for diagnostics)
+        shell: pwsh
+        run: cargo build --locked -p vhearth --bins --target ${{ matrix.target }}
+
+      - name: Run VaelJS diagnostics (portable/matrix/timeout)
+        shell: pwsh
+        env:
+          VH_BIN: ${{ github.workspace }}\target\${{ matrix.target }}\debug\vh.exe
+          REPRO_WORK: ${{ github.workspace }}\repro-work
+        run: vjs eng/windows-repro.vts
+
+      - name: Run the five existing failing e2e tests (unchanged)
+        id: existing_e2e
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          cargo test --locked -p vhearth --test e2e_tasks_runners --target ${{ matrix.target }} -- e2e_dag_hooks_extends_parameters_and_outputs e2e_cwd_and_force_flags e2e_parallel_matrix_and_fail_fast e2e_js_if_force_timeout_function_hooks_and_string_parity e2e_timeout_allow_failure_and_always_cleanup --exact --nocapture --test-threads=1
+
+      - name: Upload diagnostic evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-repro-${{ matrix.target }}
+          path: repro-work/summary.json
+          if-no-files-found: warn
+
+      - name: Job summary
+        if: always()
+        shell: pwsh
+        env:
+          EXISTING_E2E_OUTCOME: ${{ steps.existing_e2e.outcome }}
+        run: |
+          $ErrorActionPreference = "Continue"
+          "## Windows repro diagnostics ($env:RUNNER_ARCH, ${{ matrix.target }})" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          "Existing five e2e tests outcome: **$env:EXISTING_E2E_OUTCOME** (see the step log; unchanged tests, serial). Full evidence is in the summary.json artifact." | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          $summary = Join-Path $PWD "repro-work\summary.json"
+          if (Test-Path $summary) {
+            "``````json" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+            Get-Content $summary | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+            "``````" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          }

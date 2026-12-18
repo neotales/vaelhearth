@@ -1,0 +1,477 @@
+#!/usr/bin/env vjs
+// TEST-ONLY diagnostic harness for the Windows CI failures tracked in
+// .tmp/vaelhearth-win-debug/report.md (branch: windows-runner-repro).
+// This file exists only on the repro branch; it is not part of the product.
+//
+// It distinguishes, with actual process/file evidence rather than theory:
+//   A. portable overwrite (`>`) vs append (`>>`) vs append-to-existing vs
+//      chained append (the DAG-hooks shape), including exact stderr text
+//      (e.g. EBADF) and the resulting file contents;
+//   B. matrix append under fail-fast:true/max-parallel:1 and
+//      fail-fast:false/max-parallel:2 (empty log vs recorded items), so a
+//      matrix-specific defect can be separated from the plain-append defect;
+//   C. timeout behaviour for a direct child (`use: raw`, program = ping.exe
+//      itself) versus a grandchild (`use: cmd`, cmd.exe spawns ping.exe),
+//      by polling the Windows process table (pid/ppid/name) while `vh`
+//      runs and recording first/last-seen times for vh.exe, cmd.exe and
+//      ping.exe pids, plus vh's own wall-clock duration against the 1s
+//      configured timeout and whether any ping.exe survives vh's exit.
+//
+// Usage (from the repository root, Windows):
+//   vjs eng/windows-repro.vts
+// Env:
+//   VH_BIN       absolute path to the built vh binary (required)
+//   REPRO_WORK   scratch root (default: <repo>/.tmp/windows-repro), wiped per run
+// Output: REPRO_WORK/summary.json + human lines on stdout. Exit code is 0
+// whenever the harness itself completed (individual case failures are data,
+// recorded in the summary); non-zero only for harness/setup errors.
+
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import process from "node:process";
+import { fileURLToPath } from "node:url";
+
+interface CaseResult {
+  name: string;
+  kind: string;
+  ok: boolean | null;
+  exitCode: number | null;
+  elapsedMs: number;
+  stdoutTail: string;
+  stderrTail: string;
+  files: Record<string, string | null>;
+  detail: string;
+}
+
+const SCRIPT_PATH = fileURLToPath(import.meta.url);
+const REPO_ROOT = dirname(dirname(SCRIPT_PATH));
+const VH_BIN = process.env.VH_BIN ?? "";
+const WORK =
+  process.env.REPRO_WORK ?? join(REPO_ROOT, ".tmp", "windows-repro");
+const IS_WINDOWS = process.platform === "win32";
+
+function fail(message: string): never {
+  throw new Error(message);
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+function tail(text: string, max = 2000): string {
+  const t = text.replace(/\r/g, "");
+  return t.length > max ? `...${t.slice(t.length - max)}` : t;
+}
+
+function readOrNull(path: string): string | null {
+  try {
+    return readFileSync(path, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+function xdgEnv(caseDir: string): Record<string, string> {
+  const xdg = join(caseDir, ".xdg");
+  const env: Record<string, string> = {
+    VAELHEARTH_CONFIG_HOME: join(xdg, "config"),
+    VAELHEARTH_DATA_HOME: join(xdg, "data"),
+    VAELHEARTH_CACHE_HOME: join(xdg, "cache"),
+    VAELHEARTH_STATE_HOME: join(xdg, "state"),
+  };
+  for (const p of Object.values(env)) mkdirSync(p, { recursive: true });
+  return env;
+}
+
+function runVhSync(
+  caseDir: string,
+  args: string[],
+  extraEnv: Record<string, string> = {},
+): { code: number | null; out: string; err: string; elapsedMs: number } {
+  const t0 = Date.now();
+  const r = spawnSync(VH_BIN, args, {
+    cwd: caseDir,
+    encoding: "utf8",
+    timeout: 120_000,
+    env: { ...process.env, ...xdgEnv(caseDir), ...extraEnv },
+  });
+  return {
+    code: r.status,
+    out: String(r.stdout ?? ""),
+    err: `${String(r.stderr ?? "")}${r.error ? `\nharness-spawn-error: ${r.error.message}` : ""}`,
+    elapsedMs: Date.now() - t0,
+  };
+}
+
+function newCase(name: string, manifest: string, seed?: (dir: string) => void): string {
+  const dir = join(WORK, "cases", name);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "vaelenv.yaml"), manifest);
+  seed?.(dir);
+  xdgEnv(dir);
+  return dir;
+}
+
+function filesOf(dir: string, names: string[]): Record<string, string | null> {
+  const out: Record<string, string | null> = {};
+  for (const n of names) out[n] = readOrNull(join(dir, n));
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// A. Portable redirection: overwrite vs append vs append-to-existing vs chain
+// ---------------------------------------------------------------------------
+
+const PORTABLE_MANIFEST = `
+format_version: 1
+tasks:
+  overwrite_new:
+    use: portable
+    run: "echo overwritten > over.log"
+  append_new:
+    use: portable
+    run: "echo forced >> forced.log"
+  append_existing:
+    use: portable
+    run: "echo second >> app.log"
+  pre_hook:
+    use: portable
+    run: "echo pre > order.log"
+  post_hook:
+    needs: [pre_hook]
+    use: portable
+    run: "echo post >> order.log"
+  consume:
+    needs: [post_hook]
+    use: portable
+    run: "echo consumed >> order.log"
+`;
+
+function portableCases(): CaseResult[] {
+  const results: CaseResult[] = [];
+  const run = (
+    label: string,
+    task: string,
+    files: string[],
+    expect: (f: Record<string, string | null>) => boolean,
+    seedFile?: [string, string],
+  ): void => {
+    const dir = newCase(
+      `portable-${label}`,
+      PORTABLE_MANIFEST,
+      seedFile
+        ? (d) => writeFileSync(join(d, seedFile[0]), seedFile[1])
+        : undefined,
+    );
+    const r = runVhSync(dir, ["run", task]);
+    const contents = filesOf(dir, files);
+    const ok = r.code === 0 && expect(contents);
+    results.push({
+      name: `portable-${label}`,
+      kind: "portable",
+      ok,
+      exitCode: r.code,
+      elapsedMs: r.elapsedMs,
+      stdoutTail: tail(r.out),
+      stderrTail: tail(r.err),
+      files: contents,
+      detail: `task=${task}`,
+    });
+    console.log(
+      `CASE portable-${label}: exit=${r.code} ok=${ok} files=${JSON.stringify(contents)}`,
+    );
+    if (r.err.trim()) console.log(`  stderr: ${tail(r.err, 500).replace(/\n/g, " | ")}`);
+  };
+
+  const lines = (s: string | null): string[] =>
+    (s ?? "").split(/\r?\n/).filter((l) => l.length > 0);
+
+  run("overwrite_new", "overwrite_new", ["over.log"], (f) =>
+    lines(f["over.log"]).includes("overwritten"),
+  );
+  run("append_new", "append_new", ["forced.log"], (f) =>
+    lines(f["forced.log"]).includes("forced"),
+  );
+  run("append_existing", "append_existing", ["app.log"], (f) =>
+    JSON.stringify(lines(f["app.log"])) === JSON.stringify(["seed", "second"]),
+    ["app.log", "seed\n"],
+  );
+  run("append_chain_dag_hooks", "consume", ["order.log"], (f) =>
+    JSON.stringify(lines(f["order.log"])) ===
+    JSON.stringify(["pre", "post", "consumed"]),
+  );
+  return results;
+}
+
+// ---------------------------------------------------------------------------
+// B. Matrix append (fail-fast serial vs parallel), mirroring the e2e shapes
+// ---------------------------------------------------------------------------
+
+const MATRIX_MANIFEST = `
+format_version: 1
+jobs:
+  ff_true:
+    strategy:
+      fail-fast: true
+      max-parallel: 1
+      matrix:
+        item: [first, second]
+    steps:
+      - use: portable
+        run: |
+          echo "\${{ matrix.item }}" >> ff_true.log
+          if "\${{ matrix.item }}" = "first" { exit 1 }
+  ff_false:
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        item: [first, second]
+    steps:
+      - use: portable
+        run: |
+          echo "\${{ matrix.item }}" >> ff_false.log
+          if "\${{ matrix.item }}" = "first" { exit 1 }
+`;
+
+function matrixCases(): CaseResult[] {
+  const results: CaseResult[] = [];
+  const run = (label: string, job: string, file: string): void => {
+    const dir = newCase(`matrix-${label}`, MATRIX_MANIFEST);
+    const r = runVhSync(dir, ["job", "run", job]);
+    const contents = filesOf(dir, [file]);
+    results.push({
+      name: `matrix-${label}`,
+      kind: "matrix",
+      ok: null, // judged from files+exit below; keep raw evidence primary
+      exitCode: r.code,
+      elapsedMs: r.elapsedMs,
+      stdoutTail: tail(r.out),
+      stderrTail: tail(r.err),
+      files: contents,
+      detail: `job=${job}`,
+    });
+    console.log(
+      `CASE matrix-${label}: exit=${r.code} ${file}=${JSON.stringify(contents[file])}`,
+    );
+    if (r.err.trim()) console.log(`  stderr: ${tail(r.err, 500).replace(/\n/g, " | ")}`);
+  };
+  run("ff_true_serial", "ff_true", "ff_true.log");
+  run("ff_false_parallel", "ff_false", "ff_false.log");
+  return results;
+}
+
+// ---------------------------------------------------------------------------
+// C/D. Timeout: direct child (raw ping) vs grandchild (cmd -> ping)
+// ---------------------------------------------------------------------------
+
+interface ProcSight {
+  pid: number;
+  ppid: number;
+  name: string;
+  firstMs: number;
+  lastMs: number;
+}
+
+function snapshotProcesses(): { pid: number; ppid: number; name: string }[] {
+  // One pwsh probe per poll; output rows are "pid,ppid,name".
+  const cmd =
+    "Get-CimInstance Win32_Process | Where-Object { $_.Name -in @('vh.exe','cmd.exe','ping.exe') } | ForEach-Object { '{0},{1},{2}' -f $_.ProcessId, $_.ParentProcessId, $_.Name }";
+  const r = spawnSync("pwsh.exe", ["-NoProfile", "-Command", cmd], {
+    encoding: "utf8",
+    timeout: 30_000,
+  });
+  const out = String(r.stdout ?? "");
+  const rows: { pid: number; ppid: number; name: string }[] = [];
+  for (const line of out.split(/\r?\n/)) {
+    const m = line.trim().match(/^(\d+),(\d+),(.+)$/);
+    if (m) rows.push({ pid: Number(m[1]), ppid: Number(m[2]), name: m[3] });
+  }
+  return rows;
+}
+
+async function timeoutCase(
+  label: string,
+  manifest: string,
+): Promise<CaseResult & { timeline: unknown }> {
+  const dir = newCase(`timeout-${label}`, manifest);
+  const t0 = Date.now();
+  const elapsed = (): number => Date.now() - t0;
+  const child = spawn(VH_BIN, ["run", "slow"], {
+    cwd: dir,
+    env: { ...process.env, ...xdgEnv(dir) },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let out = "";
+  let err = "";
+  child.stdout.on("data", (d) => (out += String(d)));
+  child.stderr.on("data", (d) => (err += String(d)));
+  const closed = new Promise<number | null>((res) =>
+    child.on("close", (code) => res(code)),
+  );
+
+  const seen = new Map<number, ProcSight>();
+  const polls: unknown[] = [];
+  while (child.exitCode === null) {
+    if (elapsed() > 90_000) {
+      // Safety bound only: ping -n 11 cannot legitimately run this long.
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // already gone
+      }
+      break;
+    }
+    const pollStart = elapsed();
+    let rows: { pid: number; ppid: number; name: string }[] = [];
+    try {
+      rows = snapshotProcesses();
+    } catch {
+      rows = [];
+    }
+    const pollEnd = elapsed();
+    for (const row of rows) {
+      const prev = seen.get(row.pid);
+      if (prev) prev.lastMs = pollEnd;
+      else
+        seen.set(row.pid, {
+          pid: row.pid,
+          ppid: row.ppid,
+          name: row.name,
+          firstMs: pollStart,
+          lastMs: pollEnd,
+        });
+    }
+    polls.push({ startMs: pollStart, endMs: pollEnd, rows });
+    if (child.exitCode !== null) break;
+    await sleep(250);
+  }
+  const exitCode = await closed;
+  const vhElapsedMs = elapsed();
+
+  // Post-exit probes: does any ping.exe outlive vh?
+  const postExit: unknown[] = [];
+  const alivePingPids = new Set<number>();
+  for (let i = 0; i < 4; i++) {
+    const at = elapsed();
+    let rows: { pid: number; ppid: number; name: string }[] = [];
+    try {
+      rows = snapshotProcesses();
+    } catch {
+      rows = [];
+    }
+    for (const row of rows) {
+      if (row.name.toLowerCase() === "ping.exe") alivePingPids.add(row.pid);
+      const prev = seen.get(row.pid);
+      if (prev) prev.lastMs = at;
+      else
+        seen.set(row.pid, {
+          pid: row.pid,
+          ppid: row.ppid,
+          name: row.name,
+          firstMs: at,
+          lastMs: at,
+        });
+    }
+    postExit.push({ atMs: at, rows });
+    await sleep(400);
+  }
+  // Cleanup: do not leak a surviving ping into later cases on this runner.
+  for (const pid of alivePingPids) {
+    try {
+      spawnSync("taskkill.exe", ["/PID", String(pid), "/F"], { timeout: 15_000 });
+    } catch {
+      // best effort; runner is ephemeral
+    }
+  }
+
+  const timeline = {
+    vhPid: child.pid ?? null,
+    configuredTimeoutMs: 1000,
+    vhElapsedMs,
+    exitCode,
+    processes: [...seen.values()].sort((a, b) => a.firstMs - b.firstMs),
+    pingAliveAfterVhExit: [...alivePingPids],
+    polls,
+    postExitPolls: postExit,
+  };
+  console.log(
+    `CASE timeout-${label}: exit=${exitCode} vhElapsedMs=${vhElapsedMs} ` +
+      `processes=${JSON.stringify(timeline.processes)} pingAfterExit=${JSON.stringify([...alivePingPids])}`,
+  );
+  return {
+    name: `timeout-${label}`,
+    kind: "timeout",
+    ok: null,
+    exitCode,
+    elapsedMs: vhElapsedMs,
+    stdoutTail: tail(out),
+    stderrTail: tail(err),
+    files: {},
+    detail: "",
+    timeline,
+  };
+}
+
+const TIMEOUT_CMD_MANIFEST = `
+format_version: 1
+tasks:
+  slow:
+    timeout: 1
+    use: cmd
+    run: "ping -n 11 127.0.0.1 > nul"
+`;
+
+const TIMEOUT_RAW_MANIFEST = `
+format_version: 1
+tasks:
+  slow:
+    timeout: 1
+    use: raw
+    run: "ping -n 11 127.0.0.1"
+`;
+
+// ---------------------------------------------------------------------------
+
+async function main(): Promise<void> {
+  if (!VH_BIN || !existsSync(VH_BIN)) {
+    fail(`VH_BIN must point at the built vh binary (got ${JSON.stringify(VH_BIN)})`);
+  }
+  rmSync(WORK, { recursive: true, force: true });
+  mkdirSync(join(WORK, "cases"), { recursive: true });
+
+  const cases: unknown[] = [];
+  cases.push(...portableCases());
+  cases.push(...matrixCases());
+  if (IS_WINDOWS) {
+    cases.push(await timeoutCase("raw_direct_child", TIMEOUT_RAW_MANIFEST));
+    cases.push(await timeoutCase("cmd_grandchild", TIMEOUT_CMD_MANIFEST));
+  } else {
+    console.log("CASE timeout-*: skipped (Windows-only ping/cmd repro)");
+    cases.push({
+      name: "timeout-*",
+      kind: "timeout",
+      ok: null,
+      exitCode: null,
+      elapsedMs: 0,
+      stdoutTail: "",
+      stderrTail: "",
+      files: {},
+      detail: "skipped: host is not Windows",
+    });
+  }
+
+  const summary = {
+    generatedAt: new Date().toISOString(),
+    vhBin: resolve(VH_BIN),
+    platform: process.platform,
+    arch: process.arch,
+    cases,
+  };
+  writeFileSync(join(WORK, "summary.json"), `${JSON.stringify(summary, null, 2)}\n`);
+  console.log(`SUMMARY written to ${join(WORK, "summary.json")}`);
+  console.log("REPRO-HARNESS: PASS (evidence captured; case outcomes are the data)");
+}
+
+await main();
