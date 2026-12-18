@@ -3,7 +3,10 @@
 //! matrix expansion, JS lifecycle hooks, and strict CI/CD env isolation.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader};
+
+#[cfg(not(windows))]
+use std::io::Read;
 
 #[cfg(any(windows, test))]
 use std::io::Write;
@@ -34,7 +37,10 @@ use vaelhearth_js::{
 };
 use vaelhearth_policy::{Capability, CapabilityPolicy, SecretRedactor};
 
-use crate::commands::{ActionCommandFiles, process_output_bytes, process_output_line};
+use crate::commands::{ActionCommandFiles, process_output_bytes};
+
+#[cfg(not(windows))]
+use crate::commands::process_output_line;
 use crate::env_resolver::{SecretResolverFn, current_platform, resolve_environment};
 
 /// Cancellation flag shared with signal handlers and `fail_fast` matrix groups.
@@ -1930,6 +1936,7 @@ enum WaitStatus {
     Cancelled,
 }
 
+#[cfg(not(windows))]
 fn spawn_line_reader<R: Read + Send + 'static>(
     reader: R,
     is_stderr: bool,
@@ -3863,16 +3870,14 @@ jobs:
             .expect("pid probe failed to launch");
         let deadline = Instant::now() + Duration::from_secs(5);
         let status = loop {
-            match probe.try_wait().expect("pid probe poll") {
-                Some(status) => break status,
-                None => {
-                    if Instant::now() >= deadline {
-                        let _ = probe.kill();
-                        panic!("pid probe timed out for {pid}");
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
+            if let Some(status) = probe.try_wait().expect("pid probe poll") {
+                break status;
             }
+            if Instant::now() >= deadline {
+                let _ = probe.kill();
+                panic!("pid probe timed out for {pid}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
         };
         match status.code() {
             Some(0) => true,
@@ -4826,7 +4831,8 @@ jobs:
             1,
             "exactly the admitted sentinel write may run: {calls:?}"
         );
-        let delivered = String::from_utf8_lossy(&calls.concat());
+        let concat = calls.concat();
+        let delivered = String::from_utf8_lossy(&concat);
         assert!(!delivered.contains("accepted-line"), "{delivered}");
         assert!(!delivered.contains("early-secret"), "{delivered}");
     }

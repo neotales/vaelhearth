@@ -2072,7 +2072,7 @@ impl Drop for OuterJobGuard {
 /// terminates the job during unwind.
 #[cfg(windows)]
 fn run_vh_watchdog(dir: &Path, args: &[&str]) -> (Output, OuterJobGuard) {
-    use process_wrap::std::{ChildWrapper, CommandWrap, JobObject};
+    use process_wrap::std::{CommandWrap, JobObject};
 
     let xdg = dir.join(".xdg");
     let config_dir = xdg.join("config");
@@ -2104,9 +2104,10 @@ fn run_vh_watchdog(dir: &Path, args: &[&str]) -> (Output, OuterJobGuard) {
         if let Some(status) = guard.0.try_wait().expect("watchdog poll") {
             break status;
         }
-        if Instant::now() >= deadline {
-            panic!("watchdog: vh job did not empty within 15s");
-        }
+        assert!(
+            Instant::now() < deadline,
+            "watchdog: vh job did not empty within 15s"
+        );
         std::thread::sleep(std::time::Duration::from_millis(25));
     };
     let output = Output {
@@ -2139,16 +2140,14 @@ fn pid_alive(pid: u32) -> bool {
         .expect("pid probe failed to launch");
     let deadline = Instant::now() + std::time::Duration::from_secs(5);
     let status = loop {
-        match probe.try_wait().expect("pid probe poll") {
-            Some(status) => break status,
-            None => {
-                if Instant::now() >= deadline {
-                    let _ = probe.kill();
-                    panic!("pid probe timed out for {pid}");
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
+        if let Some(status) = probe.try_wait().expect("pid probe poll") {
+            break status;
         }
+        if Instant::now() >= deadline {
+            let _ = probe.kill();
+            panic!("pid probe timed out for {pid}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
     };
     match status.code() {
         Some(0) => true,
@@ -2294,14 +2293,14 @@ fn e2e_timeout_leader_exit_descendant_terminated() {
     std::fs::write(
         root.join("vaelenv.yaml"),
         format!(
-            r##"
+            r#"
 format_version: 1
 tasks:
   quick_leader:
     timeout: 3
     use: powershell
     run: "Write-Output \"::add-mask::queued-secret\"; Write-Output \"queued-secret\"; Write-Output \"::set-output name=early::yes\"; Add-Content -Path $env:VH_OUTPUT -Value \"FILE_OUT=fromfile\"; & \"{exe_arg}\" --exact descendant_helper_entry --ignored --nocapture -- parent grandchild.pid leader-exits-first 30 | Out-Null"
-"##
+"#
         ),
     )
     .unwrap();
@@ -2391,7 +2390,7 @@ fn e2e_cancellation_suppresses_incomplete_capture() {
     std::fs::write(
         root.join("vaelenv.yaml"),
         format!(
-            r##"
+            r#"
 format_version: 1
 jobs:
   cells:
@@ -2402,8 +2401,8 @@ jobs:
         v: [fail, slow]
     steps:
       - use: powershell
-        run: "if ($env:MATRIX_V -eq 'fail') { ping -n 3 127.0.0.1 | Out-Null; exit 1 } else { Write-Output \"::set-output name=early::yes\"; Add-Content -Path $env:VH_OUTPUT -Value \"FILE_OUT=fromfile\"; & \"{exe_arg}\" --exact descendant_helper_entry --ignored --nocapture -- parent grandchild.pid wait-ready 30 | Out-Null }"
-"##
+        run: "if ($env:MATRIX_V -eq 'fail') {{ ping -n 3 127.0.0.1 | Out-Null; exit 1 }} else {{ Write-Output \"::set-output name=early::yes\"; Add-Content -Path $env:VH_OUTPUT -Value \"FILE_OUT=fromfile\"; & \"{exe_arg}\" --exact descendant_helper_entry --ignored --nocapture -- parent grandchild.pid wait-ready 30 | Out-Null }}"
+"#
         ),
     )
     .unwrap();
@@ -2460,7 +2459,7 @@ jobs:
 /// Matched normal-success control for the timeout/cancellation suppression
 /// tests: the same mask/set-output/command-file commands, without revocation,
 /// must ingest demonstrably (scrubbed secret line delivered, early output and
-/// FILE_OUT present in the JSON report). The suppression assertions in the
+/// `FILE_OUT` present in the JSON report). The suppression assertions in the
 /// timeout test are only meaningful against this control.
 #[cfg(windows)]
 #[test]
