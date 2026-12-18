@@ -2299,7 +2299,12 @@ tasks:
   quick_leader:
     timeout: 3
     use: powershell
-    run: "Write-Output \"::add-mask::queued-secret\"; Write-Output \"queued-secret\"; Write-Output \"::set-output name=early::yes\"; Add-Content -Path $env:VH_OUTPUT -Value \"FILE_OUT=fromfile\"; & \"{exe_arg}\" --exact descendant_helper_entry --ignored --nocapture -- parent grandchild.pid leader-exits-first 30 | Out-Null"
+    run: "Write-Output \"::add-mask::queued-secret\"; Write-Output \"queued-secret\"; Write-Output \"::set-output name=early::yes\"; Add-Content -Path $env:VH_OUTPUT -Value \"FILE_OUT=fromfile\"; Write-Output \"pre-cutoff-marker\"; & \"{exe_arg}\" --exact descendant_helper_entry --ignored --nocapture -- parent grandchild.pid leader-exits-first 30 | Out-Null"
+  after:
+    needs: [quick_leader]
+    if: "always() && outputs.quick_leader.early == 'yes'"
+    use: powershell
+    run: "Set-Content -Path after-ran.txt -Value \"ran\""
 "#
         ),
     )
@@ -2308,7 +2313,7 @@ tasks:
     let started = Instant::now();
     // Retained through the liveness assertions below; dropping it at the end of
     // this test terminates the outer job (already empty on the success path).
-    let (timed, _job_guard) = run_vh_watchdog(root, &["--format", "json", "run", "quick_leader"]);
+    let (timed, _job_guard) = run_vh_watchdog(root, &["--format", "json", "run", "after"]);
     let elapsed = started.elapsed();
     assert!(!timed.status.success(), "quick_leader must fail");
     let stdout = String::from_utf8_lossy(&timed.stdout);
@@ -2346,6 +2351,22 @@ tasks:
     assert!(
         stderr.contains("descendant-ready-stderr"),
         "descendant must have started before cutoff: {stderr}"
+    );
+    // Ordered in-action proof: the marker is emitted on the same stdout stream
+    // AFTER the set-output line and the command-file write, so its delivery
+    // proves both were already interpreted/written before cutoff.
+    assert!(
+        stdout.contains("pre-cutoff-marker"),
+        "pre-cutoff marker must be delivered: {stdout}"
+    );
+    // Follow-up consumer: with suppressed outputs the dependent task is skipped.
+    assert!(
+        stdout.contains("\"outcome\": \"skipped\""),
+        "after must be skipped with suppressed outputs: {stdout}"
+    );
+    assert!(
+        !root.join("after-ran.txt").exists(),
+        "after must not run on suppressed outputs"
     );
     assert!(
         elapsed >= std::time::Duration::from_secs(2),
@@ -2401,7 +2422,7 @@ jobs:
         v: [fail, slow]
     steps:
       - use: powershell
-        run: "if ($env:MATRIX_V -eq 'fail') {{ ping -n 3 127.0.0.1 | Out-Null; exit 1 }} else {{ Write-Output \"::set-output name=early::yes\"; Add-Content -Path $env:VH_OUTPUT -Value \"FILE_OUT=fromfile\"; & \"{exe_arg}\" --exact descendant_helper_entry --ignored --nocapture -- parent grandchild.pid wait-ready 30 | Out-Null }}"
+        run: "if ($env:MATRIX_V -eq 'fail') {{ ping -n 3 127.0.0.1 | Out-Null; exit 1 }} else {{ Write-Output \"::set-output name=early::yes\"; Add-Content -Path $env:VH_OUTPUT -Value \"FILE_OUT=fromfile\"; Write-Output \"pre-cutoff-marker\"; & \"{exe_arg}\" --exact descendant_helper_entry --ignored --nocapture -- parent grandchild.pid wait-ready 30 | Out-Null }}"
 "#
         ),
     )
@@ -2423,6 +2444,12 @@ jobs:
     assert!(
         !stdout.contains("early"),
         "stream effects must be suppressed on cancellation: {stdout}"
+    );
+    // Ordered in-action proof: marker on the same stdout stream after the
+    // set-output line and command-file write was delivered before cutoff.
+    assert!(
+        stdout.contains("pre-cutoff-marker"),
+        "pre-cutoff marker must be delivered: {stdout}"
     );
     // Positive control: the slow cell's descendant actually started before the
     // fail-fast cancellation (its stderr handshake line is in the stderr file).
@@ -2476,12 +2503,12 @@ format_version: 1
 tasks:
   quick_success:
     use: powershell
-    run: "Write-Output \"::add-mask::queued-secret\"; Write-Output \"queued-secret\"; Write-Output \"::set-output name=early::yes\"; Add-Content -Path $env:VH_OUTPUT -Value \"FILE_OUT=fromfile\""
+    run: "Write-Output \"::add-mask::queued-secret\"; Write-Output \"queued-secret\"; Write-Output \"::set-output name=early::yes\"; Add-Content -Path $env:VH_OUTPUT -Value \"FILE_OUT=fromfile\"; Write-Output \"pre-cutoff-marker\""
 "#,
     )
     .unwrap();
 
-    let out = run_vh(root, &["--format", "json", "run", "quick_success"], &[]);
+    let (out, _job_guard) = run_vh_watchdog(root, &["--format", "json", "run", "quick_success"]);
     assert_ok(&out, "quick_success");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
@@ -2503,5 +2530,9 @@ tasks:
     assert!(
         stdout.contains("\"FILE_OUT\": \"fromfile\""),
         "command-file output must ingest on success: {stdout}"
+    );
+    assert!(
+        stdout.contains("pre-cutoff-marker"),
+        "ordered marker must be delivered on success: {stdout}"
     );
 }
