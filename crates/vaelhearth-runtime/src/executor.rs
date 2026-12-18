@@ -4,6 +4,12 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read};
+
+#[cfg(any(windows, test))]
+use std::io::Write;
+
+#[cfg(any(windows, test))]
+use crate::commands::{OutputDisposition, interpret_output_line};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -2172,42 +2178,48 @@ fn terminate_tree(child: &mut SupervisedChild, label: &str) -> Result<(), Diagno
     finish_termination(kill, reap, label, TERMINATE_GRACE)
 }
 
-/// Awaits one reader thread, optionally within `grace`.
+/// Awaits reader threads together against one shared grace deadline.
 ///
-/// With `Some(grace)` (the supervised Windows path), a reader that has not finished
-/// within the grace period yields a VH610 diagnostic instead of an unbounded join;
-/// dropping its handle detaches the thread. Detachment is ownership-safe: reader
-/// threads own clones of every captured value (the `Arc<Mutex<CommandEffects>>`
-/// capture, the redactor, and the optional output sink), so a late-finishing
-/// detached reader writes only into Arc-owned state that no caller snapshots after
-/// the error, and may still forward late lines to the sink. With `None` (the plain
-/// non-Windows legacy path) the join is unbounded, exactly as before.
+/// Only finished workers are joined. Readers still running at the deadline are
+/// reported by name in a VH610 diagnostic and detached by dropping their handles;
+/// the gate's in-flight count is included because an already-admitted blocking
+/// write may still complete exactly once after return (see `OutputGate`).
+/// Detachment is ownership-safe: gated readers own the gate `Arc`, and everything
+/// reachable through it is `Arc`/`Mutex`-owned state, so a late-finishing reader
+/// can publish at most its one already-admitted operation and then observes the
+/// closed gate and exits without interpreting or delivering anything further.
 ///
 /// # Errors
-/// Returns a VH610 diagnostic when a bounded reader does not finish within `grace`.
-fn await_reader(
-    handle: std::thread::JoinHandle<()>,
-    grace: Option<Duration>,
+/// Returns a VH610 diagnostic when any reader has not finished within `grace`.
+#[cfg(any(windows, test))]
+fn await_readers(
+    handles: Vec<(std::thread::JoinHandle<()>, &'static str)>,
+    grace: Duration,
     label: &str,
-    stream: &str,
+    gate: &OutputGate,
 ) -> Result<(), Diagnostic> {
-    let Some(grace) = grace else {
-        let _ = handle.join();
-        return Ok(());
-    };
     let started = Instant::now();
     loop {
-        if handle.is_finished() {
-            let _ = handle.join();
+        if handles.iter().all(|(handle, _)| handle.is_finished()) {
+            for (handle, _) in handles {
+                let _ = handle.join();
+            }
             return Ok(());
         }
         if started.elapsed() >= grace {
+            let detached: Vec<&str> = handles
+                .iter()
+                .filter(|(handle, _)| !handle.is_finished())
+                .map(|(_, name)| *name)
+                .collect();
             return Err(Diagnostic::new(
                 DiagnosticCategory::Runtime,
                 "VH610",
                 format!(
-                    "{stream} reader for {label} did not finish within {grace:?} \
-                     after process termination; reader thread detached"
+                    "reader(s) {detached:?} for {label} did not finish within {grace:?} \
+                     after termination (in-flight output operations: {}); \
+                     reader thread(s) detached",
+                    gate.in_flight()
                 ),
             ));
         }
@@ -2215,20 +2227,553 @@ fn await_reader(
     }
 }
 
+/// Contention budget for acquiring an output destination lock on the gated path.
+/// Expiry is an output failure, never an indefinite wait and never a bypass.
+#[cfg(windows)]
+const OUTPUT_CONTENTION_BUDGET: Duration = Duration::from_secs(2);
+
+/// Maximum assembled output line retained on the gated path. Longer lines are
+/// discarded whole (never forwarded in fragments) and assembly resumes at the
+/// next newline, bounding reader memory and allowing closure checks between chunks.
+#[cfg(any(windows, test))]
+const MAX_OUTPUT_LINE_BYTES: usize = 64 * 1024;
+
+/// Payload owned by the output gate while it is open. Reader threads retain only
+/// the gate `Arc`, never independent permanent clones of these resources, so
+/// closing the gate (taking the payload out) revokes interpretation, mask
+/// registration, effects mutation, and delivery admission at once.
+#[cfg(any(windows, test))]
+struct GatePayload {
+    effects: Arc<Mutex<CommandEffects>>,
+    redactor: SecretRedactor,
+    stdout: Option<vaelhearth_js::host::StreamSink>,
+    stderr: Option<vaelhearth_js::host::StreamSink>,
+}
+
+#[cfg(any(windows, test))]
+struct GateState {
+    payload: Option<GatePayload>,
+    in_flight: usize,
+}
+
+/// Revocable per-action output gate (Windows supervision; exercised by unit tests
+/// on other platforms under `cfg(test)`).
+///
+/// Admission model: interpretation happens under the gate lock, so once closed no
+/// worker can register a mask or mutate effects. Delivery acquires the destination
+/// first (bounded contention), then briefly takes the gate to record one in-flight
+/// primitive operation, releases the gate, and performs exactly one `write` (or
+/// `flush`) outside every gate/effects/redactor lock. Continuations, retries, and
+/// flushes are admitted separately. The explicit exception to bounded return is one
+/// already-admitted primitive call per blocked destination: it cannot be retracted
+/// once committed, may still complete (or publish its bytes downstream, inside a
+/// custom writer) after the supervisor returns, and holds only its destination
+/// guard and scrubbed bytes meanwhile. No further operation is admitted after close.
+#[cfg(any(windows, test))]
+struct OutputGate {
+    inner: Mutex<GateState>,
+    contention_budget: Duration,
+}
+
+/// One interpreted line: consumed as a workflow command, or scrubbed bytes with
+/// the destination captured while interpretation was admitted.
+#[cfg(any(windows, test))]
+enum InterpretedOutput {
+    Consumed,
+    Deliver(Vec<u8>, Option<vaelhearth_js::host::StreamSink>),
+}
+
+/// Record of one admitted primitive output operation; clearing it on drop keeps
+/// the in-flight count honest even on early returns and errors.
+#[cfg(any(windows, test))]
+struct Admission<'a> {
+    gate: &'a OutputGate,
+}
+
+#[cfg(any(windows, test))]
+impl Drop for Admission<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .gate
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.in_flight = state.in_flight.saturating_sub(1);
+    }
+}
+
+/// Process-wide reservation among gated writers for the real-stdout destination,
+/// with the same bounded-contention policy as custom sinks. It cannot control
+/// unrelated stdio users.
+#[cfg(any(windows, test))]
+static STDOUT_RESERVATION: Mutex<()> = Mutex::new(());
+
+#[cfg(any(windows, test))]
+static STDERR_RESERVATION: Mutex<()> = Mutex::new(());
+
+/// A locked output destination for one delivery.
+#[cfg(any(windows, test))]
+enum Dest<'a, 'b> {
+    Sink(std::sync::MutexGuard<'a, dyn Write + Send + 'b>),
+    Stdout(std::io::StdoutLock<'a>),
+    Stderr(std::io::StderrLock<'a>),
+}
+
+#[cfg(any(windows, test))]
+impl Write for Dest<'_, '_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Sink(guard) => guard.write(buf),
+            Self::Stdout(guard) => guard.write(buf),
+            Self::Stderr(guard) => guard.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Sink(guard) => guard.flush(),
+            Self::Stdout(guard) => guard.flush(),
+            Self::Stderr(guard) => guard.flush(),
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+impl OutputGate {
+    #[cfg(windows)]
+    fn new(
+        effects: Arc<Mutex<CommandEffects>>,
+        redactor: SecretRedactor,
+        stdout: Option<vaelhearth_js::host::StreamSink>,
+        stderr: Option<vaelhearth_js::host::StreamSink>,
+    ) -> Self {
+        Self::with_budget(effects, redactor, stdout, stderr, OUTPUT_CONTENTION_BUDGET)
+    }
+
+    fn with_budget(
+        effects: Arc<Mutex<CommandEffects>>,
+        redactor: SecretRedactor,
+        stdout: Option<vaelhearth_js::host::StreamSink>,
+        stderr: Option<vaelhearth_js::host::StreamSink>,
+        contention_budget: Duration,
+    ) -> Self {
+        Self {
+            inner: Mutex::new(GateState {
+                payload: Some(GatePayload {
+                    effects,
+                    redactor,
+                    stdout,
+                    stderr,
+                }),
+                in_flight: 0,
+            }),
+            contention_budget,
+        }
+    }
+
+    /// Revokes admission: takes the payload out under the lock and drops it after
+    /// releasing the lock. Idempotent; already-admitted operations still finish
+    /// their single primitive call, but nothing new is admitted afterwards.
+    fn close(&self) {
+        let payload = {
+            let mut state = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.payload.take()
+        };
+        drop(payload);
+    }
+
+    /// Returns whether admission has been revoked.
+    fn is_closed(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .payload
+            .is_none()
+    }
+
+    /// Returns the number of admitted primitive operations currently executing.
+    fn in_flight(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .in_flight
+    }
+
+    /// Interprets one line under the gate. Returns `None` when closed; no mask is
+    /// registered and no effects are touched after revocation.
+    fn interpret_line(&self, line: &str, is_stderr: bool) -> Option<InterpretedOutput> {
+        let state = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let payload = state.payload.as_ref()?;
+        let sink = if is_stderr {
+            payload.stderr.clone()
+        } else {
+            payload.stdout.clone()
+        };
+        match interpret_output_line(line, is_stderr, &payload.effects, &payload.redactor) {
+            OutputDisposition::Consumed => Some(InterpretedOutput::Consumed),
+            OutputDisposition::Deliver(bytes) => Some(InterpretedOutput::Deliver(bytes, sink)),
+        }
+    }
+
+    /// Admits one primitive operation if the gate is still open.
+    fn admit(&self) -> Option<Admission<'_>> {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.payload.as_ref()?;
+        state.in_flight += 1;
+        Some(Admission { gate: self })
+    }
+
+    /// Acquires a destination lock with short backoff within the contention
+    /// budget. Poison and sustained contention are output failures.
+    fn try_lock_bounded<'a, T: ?Sized>(
+        &self,
+        mutex: &'a Mutex<T>,
+        what: &str,
+    ) -> std::io::Result<std::sync::MutexGuard<'a, T>> {
+        let started = Instant::now();
+        let mut backoff = Duration::from_millis(1);
+        loop {
+            match mutex.try_lock() {
+                Ok(guard) => return Ok(guard),
+                Err(std::sync::TryLockError::Poisoned(err)) => {
+                    return Err(std::io::Error::other(format!("{what} poisoned: {err}")));
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    let elapsed = started.elapsed();
+                    if elapsed >= self.contention_budget {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            format!(
+                                "{what} contention exceeded the output budget of {:?}",
+                                self.contention_budget
+                            ),
+                        ));
+                    }
+                    std::thread::sleep(backoff.min(self.contention_budget.saturating_sub(elapsed)));
+                    backoff = (backoff * 2).min(Duration::from_millis(10));
+                }
+            }
+        }
+    }
+
+    /// Delivers scrubbed bytes to one destination.
+    ///
+    /// The destination is locked (bounded contention) before final admission;
+    /// each primitive `write` continuation and the trailing `flush` are admitted
+    /// separately, so revocation between calls discards the remainder without
+    /// touching the destination again. Returns `Ok(false)` when closed before or
+    /// during delivery, `Ok(true)` when fully delivered and flushed, and an I/O
+    /// error on contention, poison, or writer failure.
+    fn deliver(
+        &self,
+        bytes: &[u8],
+        is_stderr: bool,
+        sink: Option<&vaelhearth_js::host::StreamSink>,
+    ) -> std::io::Result<bool> {
+        if bytes.is_empty() {
+            return Ok(true);
+        }
+        let mut _reservation = None;
+        let mut dest = if let Some(sink) = sink {
+            Dest::Sink(self.try_lock_bounded(sink, "output sink")?)
+        } else {
+            let reservation_lock = if is_stderr {
+                &STDERR_RESERVATION
+            } else {
+                &STDOUT_RESERVATION
+            };
+            _reservation =
+                Some(self.try_lock_bounded(reservation_lock, "supervised output reservation")?);
+            if is_stderr {
+                Dest::Stderr(std::io::stderr().lock())
+            } else {
+                Dest::Stdout(std::io::stdout().lock())
+            }
+        };
+        let mut offset = 0;
+        while offset < bytes.len() {
+            let written = {
+                let Some(_admission) = self.admit() else {
+                    return Ok(false);
+                };
+                match dest.write(&bytes[offset..]) {
+                    Ok(written) => written,
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(err) => return Err(err),
+                }
+            };
+            if written == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write whole buffer",
+                ));
+            }
+            offset += written;
+        }
+        {
+            let Some(_admission) = self.admit() else {
+                return Ok(false);
+            };
+            dest.flush()?;
+        }
+        Ok(true)
+    }
+}
+
+/// Close-on-drop backstop for the gate: any exit path from supervision (including
+/// early returns and unwinding) revokes admission. Explicit `close()` at the
+/// supervision exit is the primary path; this makes revocation idempotent-safe.
+#[cfg(windows)]
+struct GateGuard {
+    gate: Arc<OutputGate>,
+}
+
+#[cfg(windows)]
+impl Drop for GateGuard {
+    fn drop(&mut self) {
+        self.gate.close();
+    }
+}
+
+/// Terminal state of a gated reader thread, reported exactly once (a panicking
+/// reader reports nothing, which the supervisor detects as a disconnect).
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReaderKind {
+    /// EOF reached; every complete line and the final unterminated line delivered.
+    Eof,
+    /// Gate closed before EOF; remaining input discarded unprocessed.
+    Closed,
+    /// Pipe read or UTF-8 decoding failed.
+    ReadFailed,
+    /// Destination contention, poison, or writer failure.
+    DeliverFailed,
+    /// Reader thread exited (panicked) without reporting an outcome.
+    Panicked,
+}
+
+#[cfg(any(windows, test))]
+struct ReaderOutcome {
+    kind: ReaderKind,
+    detail: Option<String>,
+}
+
+#[cfg(any(windows, test))]
+impl ReaderOutcome {
+    fn new(kind: ReaderKind) -> Self {
+        Self { kind, detail: None }
+    }
+
+    fn failed(kind: ReaderKind, err: &std::io::Error) -> Self {
+        Self {
+            kind,
+            detail: Some(err.to_string()),
+        }
+    }
+}
+
+/// Result of feeding one assembled line to the gate.
+#[cfg(any(windows, test))]
+enum LineResult {
+    Continue,
+    Closed,
+    Failed(std::io::Error),
+}
+
+/// Interprets and delivers one assembled line through the gate.
+#[cfg(any(windows, test))]
+fn process_gated_line(line_bytes: &[u8], is_stderr: bool, gate: &OutputGate) -> LineResult {
+    let Ok(text) = std::str::from_utf8(line_bytes) else {
+        return LineResult::Failed(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid UTF-8 in output line",
+        ));
+    };
+    match gate.interpret_line(text, is_stderr) {
+        None => LineResult::Closed,
+        Some(InterpretedOutput::Consumed) => LineResult::Continue,
+        Some(InterpretedOutput::Deliver(bytes, sink)) => {
+            match gate.deliver(&bytes, is_stderr, sink.as_ref()) {
+                Ok(true) => LineResult::Continue,
+                Ok(false) => LineResult::Closed,
+                Err(err) => LineResult::Failed(err),
+            }
+        }
+    }
+}
+
+/// Runs one gated reader: chunked reads outside the gate, closure checked before
+/// and between chunks, capped line assembly, delivery outside all internal locks.
+#[cfg(any(windows, test))]
+fn run_gated_reader<R: BufRead>(
+    mut reader: R,
+    is_stderr: bool,
+    gate: &OutputGate,
+) -> ReaderOutcome {
+    let mut current: Vec<u8> = Vec::new();
+    let mut discarding = false;
+    loop {
+        if gate.is_closed() {
+            return ReaderOutcome::new(ReaderKind::Closed);
+        }
+        let chunk = match reader.fill_buf() {
+            Ok([]) => break,
+            Ok(buf) => buf.to_vec(),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+            Err(err) => return ReaderOutcome::failed(ReaderKind::ReadFailed, &err),
+        };
+        let consumed = chunk.len();
+        reader.consume(consumed);
+        let mut start = 0;
+        for index in 0..chunk.len() {
+            if chunk[index] != b'\n' {
+                continue;
+            }
+            let segment = &chunk[start..=index];
+            start = index + 1;
+            if discarding {
+                discarding = false;
+                continue;
+            }
+            current.extend_from_slice(segment);
+            if current.len() > MAX_OUTPUT_LINE_BYTES {
+                // Oversized line discarded whole; this segment ended with the
+                // newline, so assembly resumes cleanly at the next line.
+                current.clear();
+                continue;
+            }
+            match process_gated_line(&current, is_stderr, gate) {
+                LineResult::Continue => current.clear(),
+                LineResult::Closed => return ReaderOutcome::new(ReaderKind::Closed),
+                LineResult::Failed(err) => {
+                    return ReaderOutcome::failed(ReaderKind::DeliverFailed, &err);
+                }
+            }
+        }
+        if start < chunk.len() {
+            if discarding {
+                // Remainder of an oversized line: dropped until its newline.
+            } else {
+                current.extend_from_slice(&chunk[start..]);
+                if current.len() > MAX_OUTPUT_LINE_BYTES {
+                    discarding = true;
+                    current.clear();
+                }
+            }
+        }
+    }
+    if !discarding && !current.is_empty() {
+        match process_gated_line(&current, is_stderr, gate) {
+            LineResult::Continue => {}
+            LineResult::Closed => return ReaderOutcome::new(ReaderKind::Closed),
+            LineResult::Failed(err) => {
+                return ReaderOutcome::failed(ReaderKind::DeliverFailed, &err);
+            }
+        }
+    }
+    ReaderOutcome::new(ReaderKind::Eof)
+}
+
+/// Spawns a gated reader thread reporting its terminal outcome on the channel.
+#[cfg(any(windows, test))]
+fn spawn_gated_reader<R: BufRead + Send + 'static>(
+    reader: R,
+    is_stderr: bool,
+    gate: Arc<OutputGate>,
+) -> std::io::Result<(std::thread::JoinHandle<()>, mpsc::Receiver<ReaderOutcome>)> {
+    let (tx, rx) = mpsc::channel();
+    let handle = std::thread::Builder::new()
+        .name(if is_stderr {
+            "vh-stderr-reader".to_owned()
+        } else {
+            "vh-stdout-reader".to_owned()
+        })
+        .spawn(move || {
+            let outcome = run_gated_reader(reader, is_stderr, &gate);
+            let _ = tx.send(outcome);
+        })?;
+    Ok((handle, rx))
+}
+
+/// Polls one reader outcome slot without blocking; a disconnected channel means
+/// the reader exited without reporting (panic) and is recorded as such.
+#[cfg(any(windows, test))]
+fn poll_reader_outcome(rx: &mpsc::Receiver<ReaderOutcome>, slot: &mut Option<ReaderOutcome>) {
+    if slot.is_some() {
+        return;
+    }
+    match rx.try_recv() {
+        Ok(outcome) => *slot = Some(outcome),
+        Err(mpsc::TryRecvError::Empty) => {}
+        Err(mpsc::TryRecvError::Disconnected) => {
+            *slot = Some(ReaderOutcome {
+                kind: ReaderKind::Panicked,
+                detail: Some("reader thread exited without reporting an outcome".to_owned()),
+            });
+        }
+    }
+}
+
+/// Returns a failure description when a reader outcome is not clean EOF.
+#[cfg(any(windows, test))]
+fn reader_failure(outcome: Option<&ReaderOutcome>, stream: &str) -> Option<String> {
+    let outcome = outcome?;
+    let label = match outcome.kind {
+        ReaderKind::Eof => return None,
+        ReaderKind::Closed => return Some(format!("{stream} reader closed before EOF")),
+        ReaderKind::ReadFailed => "read failed",
+        ReaderKind::DeliverFailed => "delivery failed",
+        ReaderKind::Panicked => "panicked",
+    };
+    Some(match &outcome.detail {
+        Some(detail) => format!("{stream} reader failed ({label}): {detail}"),
+        None => format!("{stream} reader failed ({label})"),
+    })
+}
+
+/// How supervision ended. `Failed` carries the poll/reader/setup cause; it is
+/// constructed only on the Windows supervision path.
+#[allow(dead_code)]
+enum ExitDecision {
+    Exited(i32),
+    TimedOut,
+    Cancelled,
+    Failed(String),
+}
+
 /// Spawns `cmd` with piped stdout/stderr and polls it for leader exit, stream EOF,
 /// cancellation, and deadline.
 ///
 /// Supervision runs through both leader exit and stream EOF: the leader's exit code
 /// is retained once observed, and deadline/cancellation stay armed while a descendant
-/// still holds the pipes open. If either fires before EOF, the tree is terminated
-/// and reaped (bounded; diagnostic on failure) before the readers are awaited.
-/// Job emptiness normally lets readers see EOF, but does not guarantee it (a reader
-/// can stall in an output callback, or an outside-job process can inherit a pipe),
-/// so on Windows the reader await is itself bounded and reports a diagnostic --
-/// detaching the reader thread -- rather than joining unboundedly. On the plain
-/// (non-Windows) path only the leader can be killed and the join remains unbounded,
-/// exactly as before tree supervision existed; that Unix pipe-holding-descendant
-/// hang is a known separate issue, intentionally unchanged here.
+/// still holds the pipes open. Every exit path is unified: on Windows the output
+/// gate is revoked first (no new masks, effects, or output afterwards), then the
+/// tree is terminated and reaped boundedly even if signalling or reaping fails, and
+/// both reader threads are awaited against one shared grace deadline. Unconfirmed
+/// cleanup -- tree not confirmed gone, a reader failure, or a reader still running
+/// past the grace -- is reported as one VH610 diagnostic naming every cause instead
+/// of a clean timeout/cancel. The sole exception to bounded return is one primitive
+/// output operation already admitted to a blocked destination, which cannot be
+/// retracted once committed; it holds no gate authority after revocation. Clean
+/// termination preserves `TimedOut`/124 and `Cancelled`/130.
+///
+/// On the plain (non-Windows) path only the leader can be killed and the join
+/// remains unbounded, exactly as before tree supervision existed; that Unix
+/// pipe-holding-descendant hang is a known separate issue, intentionally unchanged.
+#[allow(clippy::too_many_lines)] // one unified supervision exit path, Windows and legacy branches kept together deliberately
 fn spawn_and_wait(
     cmd: neotales_exec::Command,
     timeout_secs: Option<u64>,
@@ -2244,72 +2789,233 @@ fn spawn_and_wait(
             format!("failed to start {label}: {err}"),
         )
     })?;
-    let stdout_handle = child.take_stdout().map(|out| {
-        spawn_line_reader(
-            out,
-            false,
-            Arc::clone(effects),
-            opts.redactor.clone(),
-            opts.stdout.clone(),
-        )
-    });
-    let stderr_handle = child.take_stderr().map(|err| {
-        spawn_line_reader(
-            err,
-            true,
-            Arc::clone(effects),
-            opts.redactor.clone(),
-            opts.stderr.clone(),
-        )
-    });
+
+    #[cfg(windows)]
+    let gate = Arc::new(OutputGate::new(
+        Arc::clone(effects),
+        opts.redactor.clone(),
+        opts.stdout.clone(),
+        opts.stderr.clone(),
+    ));
+    #[cfg(windows)]
+    let _gate_guard = GateGuard {
+        gate: Arc::clone(&gate),
+    };
+    #[cfg(windows)]
+    let mut stdout_handle: Option<std::thread::JoinHandle<()>> = None;
+    #[cfg(windows)]
+    let mut stderr_handle: Option<std::thread::JoinHandle<()>> = None;
+    #[cfg(windows)]
+    let mut stdout_rx: Option<mpsc::Receiver<ReaderOutcome>> = None;
+    #[cfg(windows)]
+    let mut stderr_rx: Option<mpsc::Receiver<ReaderOutcome>> = None;
+    #[cfg(windows)]
+    let mut stdout_outcome: Option<ReaderOutcome> = None;
+    #[cfg(windows)]
+    let mut stderr_outcome: Option<ReaderOutcome> = None;
+
+    #[cfg(not(windows))]
+    let (stdout_handle, stderr_handle) = (
+        child.take_stdout().map(|out| {
+            spawn_line_reader(
+                out,
+                false,
+                Arc::clone(effects),
+                opts.redactor.clone(),
+                opts.stdout.clone(),
+            )
+        }),
+        child.take_stderr().map(|err| {
+            spawn_line_reader(
+                err,
+                true,
+                Arc::clone(effects),
+                opts.redactor.clone(),
+                opts.stderr.clone(),
+            )
+        }),
+    );
+
+    let mut decision: Option<ExitDecision> = None;
+    #[cfg(windows)]
+    {
+        if let Some(out) = child.take_stdout() {
+            match spawn_gated_reader(BufReader::new(out), false, Arc::clone(&gate)) {
+                Ok((handle, rx)) => {
+                    stdout_handle = Some(handle);
+                    stdout_rx = Some(rx);
+                }
+                Err(err) => {
+                    decision = Some(ExitDecision::Failed(format!(
+                        "failed to start stdout reader for {label}: {err}"
+                    )));
+                }
+            }
+        } else {
+            decision = Some(ExitDecision::Failed(format!(
+                "missing stdout pipe for {label}"
+            )));
+        }
+        if decision.is_none()
+            && let Some(err) = child.take_stderr()
+        {
+            match spawn_gated_reader(BufReader::new(err), true, Arc::clone(&gate)) {
+                Ok((handle, rx)) => {
+                    stderr_handle = Some(handle);
+                    stderr_rx = Some(rx);
+                }
+                Err(err) => {
+                    decision = Some(ExitDecision::Failed(format!(
+                        "failed to start stderr reader for {label}: {err}"
+                    )));
+                }
+            }
+        } else if decision.is_none() {
+            decision = Some(ExitDecision::Failed(format!(
+                "missing stderr pipe for {label}"
+            )));
+        }
+    }
 
     let deadline = timeout_secs.map(|s| Instant::now() + Duration::from_secs(s));
     let mut leader_status: Option<std::process::ExitStatus> = None;
-    let wait_status = loop {
-        if leader_status.is_none() {
-            leader_status = child.try_wait_leader().map_err(|err| {
-                Diagnostic::new(
-                    DiagnosticCategory::Runtime,
-                    "VH610",
-                    format!("failed waiting on {label}: {err}"),
-                )
-            })?;
-        }
-        let readers_done = stdout_handle
-            .as_ref()
-            .is_none_or(std::thread::JoinHandle::is_finished)
-            && stderr_handle
+    if decision.is_none() {
+        loop {
+            if leader_status.is_none() {
+                match child.try_wait_leader() {
+                    Ok(status) => leader_status = status,
+                    Err(err) => {
+                        #[cfg(windows)]
+                        {
+                            decision = Some(ExitDecision::Failed(format!(
+                                "failed waiting on {label}: {err}"
+                            )));
+                            break;
+                        }
+                        #[cfg(not(windows))]
+                        return Err(Diagnostic::new(
+                            DiagnosticCategory::Runtime,
+                            "VH610",
+                            format!("failed waiting on {label}: {err}"),
+                        ));
+                    }
+                }
+            }
+            #[cfg(windows)]
+            {
+                if let Some(rx) = &stdout_rx {
+                    poll_reader_outcome(rx, &mut stdout_outcome);
+                }
+                if let Some(rx) = &stderr_rx {
+                    poll_reader_outcome(rx, &mut stderr_outcome);
+                }
+                if let Some(failure) = reader_failure(stdout_outcome.as_ref(), "stdout")
+                    .or_else(|| reader_failure(stderr_outcome.as_ref(), "stderr"))
+                {
+                    decision = Some(ExitDecision::Failed(failure));
+                    break;
+                }
+            }
+            let readers_done = stdout_handle
                 .as_ref()
-                .is_none_or(std::thread::JoinHandle::is_finished);
-        if let Some(status) = leader_status
-            && readers_done
-        {
-            break WaitStatus::Exited(status.code().unwrap_or(1));
+                .is_none_or(std::thread::JoinHandle::is_finished)
+                && stderr_handle
+                    .as_ref()
+                    .is_none_or(std::thread::JoinHandle::is_finished);
+            #[cfg(windows)]
+            let readers_eof = readers_done
+                && matches!(
+                    stdout_outcome,
+                    Some(ReaderOutcome {
+                        kind: ReaderKind::Eof,
+                        ..
+                    })
+                )
+                && matches!(
+                    stderr_outcome,
+                    Some(ReaderOutcome {
+                        kind: ReaderKind::Eof,
+                        ..
+                    })
+                );
+            #[cfg(not(windows))]
+            let readers_eof = readers_done;
+            if let Some(status) = leader_status
+                && readers_eof
+            {
+                decision = Some(ExitDecision::Exited(status.code().unwrap_or(1)));
+                break;
+            }
+            if cancellation.is_cancelled() {
+                decision = Some(ExitDecision::Cancelled);
+                break;
+            }
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                decision = Some(ExitDecision::TimedOut);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
         }
-        if cancellation.is_cancelled() {
-            terminate_tree(&mut child, label)?;
-            break WaitStatus::Cancelled;
-        }
-        if deadline.is_some_and(|d| Instant::now() >= d) {
-            terminate_tree(&mut child, label)?;
-            break WaitStatus::TimedOut;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    };
+    }
+    // Unreachable: reader setup above sets a decision on failure, and every loop
+    // break sets one. Defaulting keeps the exit path total without panicking.
+    let decision = decision.unwrap_or(ExitDecision::Cancelled);
 
-    // Windows: bounded reader await (see await_reader). Other platforms: legacy
-    // unbounded join, unchanged.
+    // Unified supervision exit: revoke admission first, then bounded cleanup
+    // even when signalling or reaping fails.
     #[cfg(windows)]
-    let reader_grace = Some(READER_GRACE);
+    gate.close();
+    let mut causes: Vec<String> = Vec::new();
+    if let ExitDecision::Failed(message) = &decision {
+        causes.push(message.clone());
+    }
+    let terminate_result = match &decision {
+        ExitDecision::Exited(_) => Ok(()),
+        _ => terminate_tree(&mut child, label),
+    };
+    #[cfg(windows)]
+    if let Err(diag) = terminate_result {
+        causes.push(diag.message);
+    }
     #[cfg(not(windows))]
-    let reader_grace: Option<Duration> = None;
-    if let Some(h) = stdout_handle {
-        await_reader(h, reader_grace, label, "stdout")?;
+    terminate_result?;
+
+    #[cfg(windows)]
+    {
+        let mut handles: Vec<(std::thread::JoinHandle<()>, &'static str)> = Vec::new();
+        if let Some(handle) = stdout_handle.take() {
+            handles.push((handle, "stdout"));
+        }
+        if let Some(handle) = stderr_handle.take() {
+            handles.push((handle, "stderr"));
+        }
+        if let Err(diag) = await_readers(handles, READER_GRACE, label, &gate) {
+            causes.push(diag.message);
+        }
     }
-    if let Some(h) = stderr_handle {
-        await_reader(h, reader_grace, label, "stderr")?;
+    #[cfg(not(windows))]
+    {
+        if let Some(h) = stdout_handle {
+            let _ = h.join();
+        }
+        if let Some(h) = stderr_handle {
+            let _ = h.join();
+        }
     }
-    Ok(wait_status)
+
+    if causes.is_empty() {
+        return Ok(match decision {
+            ExitDecision::Exited(code) => WaitStatus::Exited(code),
+            ExitDecision::TimedOut => WaitStatus::TimedOut,
+            // Failed is unreachable here: it always pushes a cause above.
+            ExitDecision::Cancelled | ExitDecision::Failed(_) => WaitStatus::Cancelled,
+        });
+    }
+    Err(Diagnostic::new(
+        DiagnosticCategory::Runtime,
+        "VH610",
+        format!("cleanup incomplete for {label}: {}", causes.join("; ")),
+    ))
 }
 fn wait_status_to_outcome(wait: WaitStatus, label: &str, effects: CommandEffects) -> ActionOutcome {
     match wait {
@@ -2926,37 +3632,42 @@ jobs:
         command_with_parent_path(cmd)
     }
 
-    /// Builds a PowerShell leader that starts `ping` as a grandchild (inheriting the
-    /// captured pipes), records the grandchild pid for readiness/liveness checks,
-    /// and then either sleeps (`leader_sleeps`) or exits immediately.
+    /// Locates the deterministic descendant-fixture binary built alongside the
+    /// test binary (`target/<profile>/vh-test-descendant[.exe]`; test binaries
+    /// live in `target/<profile>/deps/`).
     #[cfg(windows)]
-    fn powershell_grandchild_command(
+    fn descendant_helper_exe() -> PathBuf {
+        let exe = std::env::current_exe().expect("current test exe");
+        let dir = exe
+            .parent()
+            .and_then(Path::parent)
+            .expect("test exe parent layouts");
+        let helper = dir.join("vh-test-descendant.exe");
+        assert!(
+            helper.is_file(),
+            "descendant helper not built at {} (cargo test should build package bins)",
+            helper.display()
+        );
+        helper
+    }
+
+    /// Builds the native fixture leader: it spawns the descendant with explicitly
+    /// inherited stdout/stderr, waits for the descendant's own pid handshake, then
+    /// either waits for it (`wait-ready`) or exits (`leader-exits-first`).
+    #[cfg(windows)]
+    fn descendant_helper_command(
         cwd: &Path,
         pid_path: &Path,
-        leader_sleeps: bool,
+        mode: &str,
     ) -> neotales_exec::Command {
-        let tail = if leader_sleeps {
-            "; Start-Sleep -Seconds 30"
-        } else {
-            ""
-        };
-        let script = format!(
-            "$p = Start-Process -FilePath ping -ArgumentList '-n','31','127.0.0.1' -PassThru; \
-             Set-Content -Path '{}' -Value $p.Id -Encoding ascii{tail}",
-            pid_path.display()
-        );
-        let program = std::env::var_os("SystemRoot").map_or_else(
-            || "powershell".to_owned(),
-            |root| {
-                format!(
-                    r"{}\System32\WindowsPowerShell\v1.0\powershell.exe",
-                    root.to_string_lossy()
-                )
-            },
-        );
         command_with_parent_path(
-            neotales_exec::Command::new(program)
-                .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            neotales_exec::Command::new(descendant_helper_exe())
+                .args([
+                    "parent",
+                    pid_path.as_os_str().to_str().expect("pid path utf8"),
+                    mode,
+                    "30",
+                ])
                 .current_dir(cwd),
         )
     }
@@ -3162,39 +3873,361 @@ jobs:
         assert!(got.success());
     }
 
-    /// Injected blocked reader: a bounded await returns a VH610 diagnostic within
-    /// the grace instead of joining unboundedly (simulates a reader stalled in an
-    /// output callback or on a pipe held outside the supervised tree). The sender
-    /// is held by the test so the reader stays blocked until after the await.
+    /// A sink writer recording every primitive write call and flush. If a release
+    /// receiver is armed, the first write blocks until released (a closed release
+    /// channel releases immediately); `short_first` makes that write return 1.
+    #[cfg(any(unix, windows))]
+    struct TestWriter {
+        entered: mpsc::Sender<()>,
+        release: Option<mpsc::Receiver<()>>,
+        calls: Arc<Mutex<Vec<Vec<u8>>>>,
+        flushes: Arc<std::sync::atomic::AtomicUsize>,
+        short_first: bool,
+        wrote_short: bool,
+    }
+
+    #[cfg(any(unix, windows))]
+    impl Write for TestWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let _ = self.entered.send(());
+            if let Some(release) = self.release.take() {
+                let _ = release.recv();
+            }
+            self.calls.lock().unwrap().push(buf.to_vec());
+            if self.short_first && !self.wrote_short {
+                self.wrote_short = true;
+                return Ok(1);
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.flushes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    /// Builds a gate over fresh effects/redactor with both streams on one shared
+    /// sink (or none), returning handles the test keeps for assertions.
+    #[cfg(any(unix, windows))]
+    fn test_gate(
+        sink: Option<vaelhearth_js::host::StreamSink>,
+        budget: Duration,
+    ) -> (Arc<OutputGate>, Arc<Mutex<CommandEffects>>, SecretRedactor) {
+        let effects = Arc::new(Mutex::new(CommandEffects::default()));
+        let redactor = SecretRedactor::new();
+        let gate = Arc::new(OutputGate::with_budget(
+            Arc::clone(&effects),
+            redactor.clone(),
+            sink.clone(),
+            sink,
+            budget,
+        ));
+        (gate, effects, redactor)
+    }
+
+    /// Real shared blocking sink: the first line is admitted and blocks inside
+    /// `write`; revocation must be prompt, admit nothing new (no mask, effects,
+    /// or output), contend boundedly for a second action on the busy sink, and
+    /// permit exactly the one already-admitted short write on release -- no
+    /// continuation, no flush. A fresh sink works normally afterwards.
     #[cfg(any(unix, windows))]
     #[test]
-    fn await_reader_times_out_on_blocked_reader() {
+    #[allow(clippy::too_many_lines)]
+    fn gate_revocation_blocks_new_admission_during_blocked_write() {
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let flushes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let writer = TestWriter {
+            entered: entered_tx,
+            release: Some(release_rx),
+            calls: Arc::clone(&calls),
+            flushes: Arc::clone(&flushes),
+            short_first: true,
+            wrote_short: false,
+        };
+        let sink: vaelhearth_js::host::StreamSink = Arc::new(Mutex::new(writer));
+        let (gate, effects, redactor) = test_gate(Some(sink.clone()), Duration::from_millis(60));
+        redactor.register("pre-secret");
+
+        let (result_tx, result_rx) = mpsc::channel::<Result<bool, String>>();
+        let delivery_gate = Arc::clone(&gate);
+        std::thread::spawn(move || {
+            let outcome = match delivery_gate.interpret_line("hello pre-secret\n", false) {
+                Some(InterpretedOutput::Deliver(bytes, sink)) => delivery_gate
+                    .deliver(&bytes, false, sink.as_ref())
+                    .map_err(|err| err.to_string()),
+                Some(InterpretedOutput::Consumed) => Err("unexpected consumed".to_owned()),
+                None => Err("unexpected closed".to_owned()),
+            };
+            let _ = result_tx.send(outcome);
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("writer entered write");
+        assert_eq!(gate.in_flight(), 1);
+
+        let close_started = Instant::now();
+        gate.close();
+        assert!(
+            close_started.elapsed() < Duration::from_secs(1),
+            "close blocked on the admitted write"
+        );
+        assert!(
+            gate.interpret_line("::add-mask::late-secret\n", false)
+                .is_none()
+        );
+        assert!(gate.interpret_line("ordinary-output\n", false).is_none());
+        {
+            let effects = effects.lock().unwrap();
+            assert!(
+                effects.masks.is_empty(),
+                "late mask must not register effects"
+            );
+            assert!(effects.outputs.is_empty());
+        }
+        assert_eq!(redactor.redact_text("late-secret"), "late-secret");
+        assert!(
+            !redactor
+                .redact_text("x pre-secret y")
+                .contains("pre-secret")
+        );
+
+        // A second action on the busy sink fails promptly on contention.
+        let (gate2, _, _) = test_gate(Some(sink.clone()), Duration::from_millis(60));
+        let contended = match gate2.interpret_line("second\n", false) {
+            Some(InterpretedOutput::Deliver(bytes, sink)) => {
+                gate2.deliver(&bytes, false, sink.as_ref())
+            }
+            _ => panic!("second action must be open"),
+        };
+        let err = contended.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "no write may be attempted"
+        );
+
+        release_tx.send(()).unwrap();
+        let result = result_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("blocked delivery finished");
+        assert_eq!(result, Ok(false), "closed gate discards the remainder");
+        assert_eq!(gate.in_flight(), 0);
+        assert_eq!(flushes.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1, "exactly the admitted write ran");
+        assert!(calls[0].starts_with(b"hello "));
+        assert!(!calls[0].windows(10).any(|w| w == b"pre-secret"));
+
+        // A fresh sink works normally afterwards.
+        let (fresh_entered_tx, _fresh_entered_rx) = mpsc::channel::<()>();
+        let (fresh_release_tx, fresh_release_rx) = mpsc::channel::<()>();
+        drop(fresh_release_tx); // closed release channel: writer never blocks
+        let fresh_calls = Arc::new(Mutex::new(Vec::new()));
+        let fresh_flushes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fresh_sink: vaelhearth_js::host::StreamSink = Arc::new(Mutex::new(TestWriter {
+            entered: fresh_entered_tx,
+            release: Some(fresh_release_rx),
+            calls: Arc::clone(&fresh_calls),
+            flushes: Arc::clone(&fresh_flushes),
+            short_first: false,
+            wrote_short: false,
+        }));
+        let (gate3, _, _) = test_gate(Some(fresh_sink), Duration::from_millis(60));
+        match gate3.interpret_line("fresh\n", false) {
+            Some(InterpretedOutput::Deliver(bytes, sink)) => {
+                assert!(gate3.deliver(&bytes, false, sink.as_ref()).unwrap());
+            }
+            _ => panic!("fresh action must deliver"),
+        }
+        assert_eq!(*fresh_calls.lock().unwrap(), vec![b"fresh\n".to_vec()]);
+        assert_eq!(fresh_flushes.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// Destination mutex held externally: delivery fails on bounded contention
+    /// and makes zero write calls, even after the lock is released.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn gate_delivery_contention_expires_without_write() {
+        let (entered_tx, _entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        drop(release_tx);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let writer = TestWriter {
+            entered: entered_tx,
+            release: Some(release_rx),
+            calls: Arc::clone(&calls),
+            flushes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            short_first: false,
+            wrote_short: false,
+        };
+        let sink: vaelhearth_js::host::StreamSink = Arc::new(Mutex::new(writer));
+        let (gate, _, _) = test_gate(Some(sink.clone()), Duration::from_millis(60));
+        let held = sink.lock().unwrap();
+
+        let (result_tx, result_rx) = mpsc::channel::<Result<bool, std::io::ErrorKind>>();
+        let delivery_gate = Arc::clone(&gate);
+        let delivery_sink = sink.clone();
+        std::thread::spawn(move || {
+            let outcome = match delivery_gate.interpret_line("held\n", false) {
+                Some(InterpretedOutput::Deliver(bytes, _)) => delivery_gate
+                    .deliver(&bytes, false, Some(&delivery_sink))
+                    .map_err(|err| err.kind()),
+                _ => Err(std::io::ErrorKind::Other),
+            };
+            let _ = result_tx.send(outcome);
+        });
+        let started = Instant::now();
+        let result = result_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("contended delivery returned");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(result, Err(std::io::ErrorKind::TimedOut));
+        drop(held);
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "no write attempted before or after release"
+        );
+    }
+
+    /// Gated reader: EOF delivers complete and final unterminated lines, consumes
+    /// workflow commands, discards oversized lines whole, and a reader spawned
+    /// after revocation reports Closed without touching the destination.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn gated_reader_eof_oversize_and_closed() {
+        let make_sink = || {
+            let (entered_tx, _entered_rx) = mpsc::channel::<()>();
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            drop(release_tx);
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let sink: vaelhearth_js::host::StreamSink = Arc::new(Mutex::new(TestWriter {
+                entered: entered_tx,
+                release: Some(release_rx),
+                calls: Arc::clone(&calls),
+                flushes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                short_first: false,
+                wrote_short: false,
+            }));
+            (sink, calls)
+        };
+        let run_reader = |data: &[u8], gate: &Arc<OutputGate>| {
+            let (handle, rx) =
+                spawn_gated_reader(std::io::Cursor::new(data.to_vec()), false, Arc::clone(gate))
+                    .unwrap();
+            let outcome = rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("reader outcome");
+            await_readers(
+                vec![(handle, "stdout")],
+                Duration::from_secs(1),
+                "test",
+                gate,
+            )
+            .unwrap();
+            outcome
+        };
+
+        let (sink, calls) = make_sink();
+        let (gate, effects, _) = test_gate(Some(sink), Duration::from_millis(60));
+        let outcome = run_reader(b"line1\n::set-output name=k::v\ntrailing-no-newline", &gate);
+        assert_eq!(outcome.kind, ReaderKind::Eof);
+        let delivered: Vec<u8> = calls.lock().unwrap().concat();
+        assert_eq!(delivered, b"line1\ntrailing-no-newline");
+        assert_eq!(
+            effects.lock().unwrap().outputs.get("k").map(String::as_str),
+            Some("v")
+        );
+
+        let (sink, calls) = make_sink();
+        let (gate, _, _) = test_gate(Some(sink), Duration::from_millis(60));
+        let mut oversize = vec![b'a'; 70_000];
+        oversize.extend_from_slice(b"\nafter\n");
+        let outcome = run_reader(&oversize, &gate);
+        assert_eq!(outcome.kind, ReaderKind::Eof);
+        assert_eq!(calls.lock().unwrap().concat(), b"after\n");
+
+        let (sink, calls) = make_sink();
+        let (gate, _, _) = test_gate(Some(sink), Duration::from_millis(60));
+        gate.close();
+        let outcome = run_reader(b"never delivered\n", &gate);
+        assert_eq!(outcome.kind, ReaderKind::Closed);
+        assert!(calls.lock().unwrap().is_empty());
+    }
+
+    /// Injected blocked reader: the shared bounded await returns a VH610
+    /// diagnostic within one grace budget instead of joining unboundedly (a
+    /// reader stalled in a callback, or on a pipe held outside the supervised
+    /// tree). The sender is held so the reader stays blocked past the await.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn await_readers_times_out_on_blocked_reader() {
+        let (gate, _, _) = test_gate(None, Duration::from_millis(60));
         let (tx, rx) = mpsc::channel::<()>();
         let handle = std::thread::spawn(move || {
             let _ = rx.recv();
         });
         let started = Instant::now();
-        let err =
-            await_reader(handle, Some(Duration::from_millis(60)), "mytask", "stdout").unwrap_err();
+        let err = await_readers(
+            vec![(handle, "stdout")],
+            Duration::from_millis(60),
+            "mytask",
+            &gate,
+        )
+        .unwrap_err();
         assert_eq!(err.code, "VH610");
         assert!(err.message.contains("stdout"), "{err:?}");
         assert!(err.message.contains("mytask"), "{err:?}");
+        assert!(err.message.contains("in-flight"), "{err:?}");
         assert!(started.elapsed() < Duration::from_secs(2));
         drop(tx); // release the detached reader so it can finish and exit
     }
 
-    /// Finished readers await cleanly bounded or legacy-unbounded.
+    /// Reader outcome polling: a disconnected channel (panicked reader) and a
+    /// closed-before-EOF reader are failures with detail; clean EOF is not.
     #[cfg(any(unix, windows))]
     #[test]
-    fn await_reader_joins_finished_reader() {
-        await_reader(
-            std::thread::spawn(|| {}),
-            Some(Duration::from_millis(60)),
+    fn reader_failure_reports_panic_and_closed() {
+        let (tx, rx) = mpsc::channel::<ReaderOutcome>();
+        drop(tx);
+        let mut slot = None;
+        poll_reader_outcome(&rx, &mut slot);
+        assert!(matches!(
+            slot,
+            Some(ReaderOutcome {
+                kind: ReaderKind::Panicked,
+                ..
+            })
+        ));
+        let failure = reader_failure(slot.as_ref(), "stdout").expect("panic is a failure");
+        assert!(failure.contains("panicked"), "{failure}");
+        assert!(failure.contains("without reporting"), "{failure}");
+        let eof_outcome = ReaderOutcome::new(ReaderKind::Eof);
+        assert!(reader_failure(Some(&eof_outcome), "stdout").is_none());
+        let closed_outcome = ReaderOutcome::new(ReaderKind::Closed);
+        let closed = reader_failure(Some(&closed_outcome), "stderr")
+            .expect("closed before EOF is a failure");
+        assert!(closed.contains("closed before EOF"), "{closed}");
+    }
+
+    /// Finished readers await cleanly under the shared deadline.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn await_readers_joins_finished_readers() {
+        let (gate, _, _) = test_gate(None, Duration::from_millis(60));
+        await_readers(
+            vec![
+                (std::thread::spawn(|| {}), "stdout"),
+                (std::thread::spawn(|| {}), "stderr"),
+            ],
+            Duration::from_millis(60),
             "mytask",
-            "stderr",
+            &gate,
         )
         .unwrap();
-        await_reader(std::thread::spawn(|| {}), None, "mytask", "stderr").unwrap();
     }
 
     /// Regression (Windows): a timeout terminates descendants holding the pipes, not
@@ -3205,7 +4238,7 @@ jobs:
     fn windows_timeout_terminates_grandchild_holding_pipes() {
         let dir = tempfile::tempdir().unwrap();
         let pid_path = dir.path().join("grandchild.pid");
-        let cmd = powershell_grandchild_command(dir.path(), &pid_path, true);
+        let cmd = descendant_helper_command(dir.path(), &pid_path, "wait-ready");
         let (status, elapsed) = run_spawn_case(cmd, Some(4), &CancelWhen::Never);
         assert!(matches!(status, WaitStatus::TimedOut));
         assert!(
@@ -3223,7 +4256,7 @@ jobs:
     fn windows_cancellation_terminates_grandchild_holding_pipes() {
         let dir = tempfile::tempdir().unwrap();
         let pid_path = dir.path().join("grandchild.pid");
-        let cmd = powershell_grandchild_command(dir.path(), &pid_path, true);
+        let cmd = descendant_helper_command(dir.path(), &pid_path, "wait-ready");
         let (status, elapsed) = run_spawn_case(cmd, None, &CancelWhen::PidReady(pid_path.clone()));
         assert!(matches!(status, WaitStatus::Cancelled));
         assert!(
@@ -3242,7 +4275,7 @@ jobs:
     fn windows_leader_exit_first_deadline_terminates_descendant() {
         let dir = tempfile::tempdir().unwrap();
         let pid_path = dir.path().join("grandchild.pid");
-        let cmd = powershell_grandchild_command(dir.path(), &pid_path, false);
+        let cmd = descendant_helper_command(dir.path(), &pid_path, "leader-exits-first");
         let (status, elapsed) = run_spawn_case(cmd, Some(4), &CancelWhen::Never);
         assert!(matches!(status, WaitStatus::TimedOut));
         assert!(

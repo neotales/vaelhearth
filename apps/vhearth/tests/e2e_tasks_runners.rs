@@ -2036,11 +2036,31 @@ job("release", {
     );
 }
 
-/// Runs `vh` like `run_vh` but behind a bounded watchdog: if `vh` has not exited
-/// within 15s it is killed and the test panics, so a hang regression fails fast
-/// instead of hanging the suite.
+/// Outer watchdog job retained by the test through its liveness assertions.
+/// Dropping it (normal end, assertion failure, or panic unwind) terminates the
+/// job, so `vh` and any descendant it failed to clean up cannot outlive the
+/// test; process-wrap's std job has no kill-on-close flag, hence the explicit
+/// Drop-termination guard. The job-empty `try_wait` semantics also mean the
+/// watchdog only reports completion once descendants are gone too.
 #[cfg(windows)]
-fn run_vh_watchdog(dir: &Path, args: &[&str]) -> Output {
+struct OuterJobGuard(Box<dyn process_wrap::std::ChildWrapper>);
+
+#[cfg(windows)]
+impl Drop for OuterJobGuard {
+    fn drop(&mut self) {
+        let _ = process_wrap::std::ChildWrapper::start_kill(&mut *self.0);
+        let _ = process_wrap::std::ChildWrapper::wait(&mut *self.0);
+    }
+}
+
+/// Runs `vh` like `run_vh` but with file-backed output (no pipe-EOF dependency
+/// after leader exit) inside an outer job, behind a bounded watchdog: if the
+/// job has not emptied within 15s the test panics and the guard's drop
+/// terminates the job during unwind.
+#[cfg(windows)]
+fn run_vh_watchdog(dir: &Path, args: &[&str]) -> (Output, OuterJobGuard) {
+    use process_wrap::std::{ChildWrapper, CommandWrap, JobObject};
+
     let xdg = dir.join(".xdg");
     let config_dir = xdg.join("config");
     let data_dir = xdg.join("data");
@@ -2049,6 +2069,10 @@ fn run_vh_watchdog(dir: &Path, args: &[&str]) -> Output {
     for p in [&config_dir, &data_dir, &cache_dir, &state_dir] {
         std::fs::create_dir_all(p).unwrap();
     }
+    let stdout_path = dir.join("vh-watchdog-stdout.log");
+    let stderr_path = dir.join("vh-watchdog-stderr.log");
+    let stdout_file = std::fs::File::create(&stdout_path).unwrap();
+    let stderr_file = std::fs::File::create(&stderr_path).unwrap();
     let mut cmd = Command::new(vh_bin());
     cmd.current_dir(dir)
         .args(args)
@@ -2056,21 +2080,28 @@ fn run_vh_watchdog(dir: &Path, args: &[&str]) -> Output {
         .env("VAELHEARTH_DATA_HOME", &data_dir)
         .env("VAELHEARTH_CACHE_HOME", &cache_dir)
         .env("VAELHEARTH_STATE_HOME", &state_dir)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    let mut child = cmd.spawn().unwrap();
+        .stdout(std::process::Stdio::from(stdout_file))
+        .stderr(std::process::Stdio::from(stderr_file));
+    let mut wrapped = CommandWrap::from(cmd);
+    wrapped.wrap(JobObject);
+    let spawned = wrapped.spawn().expect("spawn vh under watchdog job");
+    let mut guard = OuterJobGuard(spawned);
     let deadline = Instant::now() + std::time::Duration::from_secs(15);
-    loop {
-        if child.try_wait().unwrap().is_some() {
-            break;
+    let status = loop {
+        if let Some(status) = guard.0.try_wait().expect("watchdog poll") {
+            break status;
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
-            panic!("watchdog: vh did not exit within 15s");
+            panic!("watchdog: vh job did not empty within 15s");
         }
         std::thread::sleep(std::time::Duration::from_millis(25));
-    }
-    child.wait_with_output().unwrap()
+    };
+    let output = Output {
+        status,
+        stdout: std::fs::read(&stdout_path).unwrap(),
+        stderr: std::fs::read(&stderr_path).unwrap(),
+    };
+    (output, guard)
 }
 
 /// Reports whether `pid` is alive via a PowerShell probe with distinct exit
@@ -2098,7 +2129,7 @@ fn pid_alive(pid: u32) -> bool {
 }
 
 /// Regression (public task path, Windows): the leader exits immediately while its
-/// `ping` descendant keeps the captured stderr pipe open. The task deadline must
+/// native-fixture descendant keeps the captured pipes open. The task deadline must
 /// stay armed through stream EOF and terminate the descendant. This asserts the
 /// timeout-specific JSON outcome (not just any failure), the grandchild pid
 /// readiness handshake, and descendant liveness, behind a bounded watchdog.
@@ -2107,21 +2138,31 @@ fn pid_alive(pid: u32) -> bool {
 fn e2e_timeout_leader_exit_descendant_terminated() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
+    // Native fixture: the helper's `parent` spawns the descendant with inherited
+    // stdout/stderr, waits for the descendant's own pid handshake, then exits.
+    // Run through `cmd` (the proven shape) so the leader is `cmd` and the
+    // descendant is two levels down, exactly like cmd -> ping.
+    let helper = std::path::Path::new(env!("CARGO_BIN_EXE_vh-test-descendant")).to_path_buf();
+    let helper_arg = helper.to_string_lossy().replace('\\', "/");
     std::fs::write(
         root.join("vaelenv.yaml"),
-        r#"
+        format!(
+            r#"
 format_version: 1
 tasks:
   quick_leader:
     timeout: 3
-    use: powershell
-    run: "$p = Start-Process -FilePath ping -ArgumentList '-n','31','127.0.0.1' -PassThru; Set-Content -Path 'grandchild.pid' -Value $p.Id -Encoding ascii"
-"#,
+    use: cmd
+    run: "{helper_arg} parent grandchild.pid leader-exits-first 30"
+"#
+        ),
     )
     .unwrap();
 
     let started = Instant::now();
-    let timed = run_vh_watchdog(root, &["--format", "json", "run", "quick_leader"]);
+    // Retained through the liveness assertions below; dropping it at the end of
+    // this test terminates the outer job (already empty on the success path).
+    let (_job_guard, timed) = run_vh_watchdog(root, &["--format", "json", "run", "quick_leader"]);
     let elapsed = started.elapsed();
     assert!(!timed.status.success(), "quick_leader must fail");
     let stdout = String::from_utf8_lossy(&timed.stdout);
