@@ -92,12 +92,33 @@ fn create_tool_archive(
     write_tool_archive(dir, filename, &member, &payload)
 }
 
-/// Asserts the persisted receipt/lock record the actual installed basename
+/// Asserts the pre-install lockfile pins the DECLARED selector (`greeter`) for
+/// the greeter entry — not the installed basename, which only receipt-derived
+/// upserts on applicable unlocked installs may record — and returns the lock
+/// bytes so callers can prove a locked install leaves them unchanged.
+fn assert_lock_pins_declared_selector(dir: &Path) -> Vec<u8> {
+    let lock_bytes = std::fs::read(dir.join("vaelenv.lock")).unwrap();
+    let lock_json: serde_json::Value = serde_json::from_slice(&lock_bytes).unwrap();
+    let greeter_entry = lock_json["tools"]
+        .as_array()
+        .and_then(|tools| tools.iter().find(|entry| entry["id"] == "greeter"))
+        .expect("lock entry for greeter");
+    assert_eq!(
+        greeter_entry["binaries"],
+        serde_json::json!(["greeter"]),
+        "pre-install lock must pin the declared selector: {lock_json}"
+    );
+    lock_bytes
+}
+
+/// Asserts the persisted receipt records the actual installed basename
 /// (greeter.exe on Windows for a bare declaration against a greeter.exe member,
 /// greeter elsewhere), that `which` reports it, and that same-version
-/// reinstall reuses the receipt with the tool staying callable.
+/// reinstall reuses the receipt with the tool staying callable. (The lockfile
+/// is asserted separately at lock/install time: `tool lock` pins the declared
+/// selector, and locked installs do not rewrite it.)
 fn assert_greeter_installed_and_reusable(dir: &Path, data: &Path) {
-    // Persisted receipt and lock must record the actual installed basename:
+    // Persisted receipt must record the actual installed basename:
     // greeter.exe on Windows (bare declaration, .exe member), greeter elsewhere.
     let expected_bin = if cfg!(windows) {
         "greeter.exe"
@@ -105,11 +126,6 @@ fn assert_greeter_installed_and_reusable(dir: &Path, data: &Path) {
         "greeter"
     };
     assert_receipt_binaries(data, "greeter", "1.2.3", expected_bin);
-    let lock_body = std::fs::read_to_string(dir.join("vaelenv.lock")).unwrap();
-    assert!(
-        lock_body.contains(expected_bin),
-        "lock must record installed basename {expected_bin}: {lock_body}"
-    );
 
     let which = run_vh(dir, data, &["tool", "which", "greeter"]);
     assert!(which.status.success());
@@ -136,11 +152,18 @@ fn assert_greeter_installed_and_reusable(dir: &Path, data: &Path) {
     );
 
     // Same-version reinstall reuses the receipt: basename persists and the
-    // tool stays callable without re-extraction.
+    // tool stays callable without re-extraction. The manifest declares both
+    // sha256 and url, so no receipt upsert rewrites the lockfile either.
+    let lock_before_reinstall = std::fs::read(dir.join("vaelenv.lock")).unwrap();
     let reinstall = run_vh(dir, data, &["tool", "install"]);
     assert!(
         reinstall.status.success(),
         "reinstall failed: {reinstall:?}"
+    );
+    assert_eq!(
+        std::fs::read(dir.join("vaelenv.lock")).unwrap(),
+        lock_before_reinstall,
+        "reinstall with declared sha256+url must not rewrite the lockfile"
     );
     assert_receipt_binaries(data, "greeter", "1.2.3", expected_bin);
     let exec_again = run_vh(dir, data, &["exec", "--", "greeter"]);
@@ -216,8 +239,14 @@ tools:
     let lock = run_vh(dir.path(), data.path(), &["tool", "lock"]);
     assert!(lock.status.success(), "lock failed: {lock:?}");
     assert!(dir.path().join("vaelenv.lock").is_file());
+    let lock_bytes_before_install = assert_lock_pins_declared_selector(dir.path());
 
     let install = run_vh(dir.path(), data.path(), &["tool", "install", "--locked"]);
+    assert_eq!(
+        std::fs::read(dir.path().join("vaelenv.lock")).unwrap(),
+        lock_bytes_before_install,
+        "locked install must not rewrite the lockfile"
+    );
     assert!(install.status.success(), "install failed: {install:?}");
 
     let verify = run_vh(
