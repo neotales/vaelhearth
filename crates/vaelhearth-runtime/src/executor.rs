@@ -1903,6 +1903,10 @@ struct ActionOutcome {
     cancelled: bool,
     effects: CommandEffects,
     message: Option<String>,
+    /// Windows only: capture was revoked before EOF (timeout/cancel), so stream
+    /// effects were suppressed and command-file ingestion must be skipped by
+    /// the caller. Registered masks are preserved either way.
+    capture_incomplete: bool,
 }
 
 impl ActionOutcome {
@@ -2232,9 +2236,10 @@ fn await_readers(
 #[cfg(windows)]
 const OUTPUT_CONTENTION_BUDGET: Duration = Duration::from_secs(2);
 
-/// Maximum assembled output line retained on the gated path. Longer lines are
-/// discarded whole (never forwarded in fragments) and assembly resumes at the
-/// next newline, bounding reader memory and allowing closure checks between chunks.
+/// Maximum assembled output line retained on the gated path. A longer line is
+/// rejected whole as an explicit reader failure (never interpreted, never
+/// forwarded in fragments), bounding reader memory and allowing closure checks
+/// between chunks.
 #[cfg(any(windows, test))]
 const MAX_OUTPUT_LINE_BYTES: usize = 64 * 1024;
 
@@ -2442,6 +2447,12 @@ impl OutputGate {
         let started = Instant::now();
         let mut backoff = Duration::from_millis(1);
         loop {
+            if self.is_closed() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "output gate closed during destination contention",
+                ));
+            }
             match mutex.try_lock() {
                 Ok(guard) => return Ok(guard),
                 Err(std::sync::TryLockError::Poisoned(err)) => {
@@ -2557,6 +2568,10 @@ enum ReaderKind {
     ReadFailed,
     /// Destination contention, poison, or writer failure.
     DeliverFailed,
+    /// A single output line exceeded the assembly cap. The line is rejected
+    /// whole (never interpreted, never forwarded in fragments) and capture is
+    /// incomplete, so the supervisor fails the action instead of continuing.
+    Oversized,
     /// Reader thread exited (panicked) without reporting an outcome.
     Panicked,
 }
@@ -2611,8 +2626,19 @@ fn process_gated_line(line_bytes: &[u8], is_stderr: bool, gate: &OutputGate) -> 
     }
 }
 
+/// Builds the explicit failure for a line exceeding the assembly cap. The message
+/// carries no output content.
+#[cfg(any(windows, test))]
+fn oversized_line_error() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!("oversized output line exceeded {MAX_OUTPUT_LINE_BYTES} bytes; capture incomplete"),
+    )
+}
+
 /// Runs one gated reader: chunked reads outside the gate, closure checked before
-/// and between chunks, capped line assembly, delivery outside all internal locks.
+/// and between chunks, capped line assembly (oversized lines fail the reader
+/// before any interpretation or delivery), delivery outside all internal locks.
 #[cfg(any(windows, test))]
 fn run_gated_reader<R: BufRead>(
     mut reader: R,
@@ -2620,7 +2646,6 @@ fn run_gated_reader<R: BufRead>(
     gate: &OutputGate,
 ) -> ReaderOutcome {
     let mut current: Vec<u8> = Vec::new();
-    let mut discarding = false;
     loop {
         if gate.is_closed() {
             return ReaderOutcome::new(ReaderKind::Closed);
@@ -2644,16 +2669,9 @@ fn run_gated_reader<R: BufRead>(
             }
             let segment = &chunk[start..=index];
             start = index + 1;
-            if discarding {
-                discarding = false;
-                continue;
-            }
             current.extend_from_slice(segment);
             if current.len() > MAX_OUTPUT_LINE_BYTES {
-                // Oversized line discarded whole; this segment ended with the
-                // newline, so assembly resumes cleanly at the next line.
-                current.clear();
-                continue;
+                return ReaderOutcome::failed(ReaderKind::Oversized, &oversized_line_error());
             }
             match process_gated_line(&current, is_stderr, gate) {
                 LineResult::Continue => current.clear(),
@@ -2664,18 +2682,13 @@ fn run_gated_reader<R: BufRead>(
             }
         }
         if start < chunk.len() {
-            if discarding {
-                // Remainder of an oversized line: dropped until its newline.
-            } else {
-                current.extend_from_slice(&chunk[start..]);
-                if current.len() > MAX_OUTPUT_LINE_BYTES {
-                    discarding = true;
-                    current.clear();
-                }
+            current.extend_from_slice(&chunk[start..]);
+            if current.len() > MAX_OUTPUT_LINE_BYTES {
+                return ReaderOutcome::failed(ReaderKind::Oversized, &oversized_line_error());
             }
         }
     }
-    if !discarding && !current.is_empty() {
+    if !current.is_empty() {
         match process_gated_line(&current, is_stderr, gate) {
             LineResult::Continue => {}
             LineResult::Closed => return ReaderOutcome::new(ReaderKind::Closed),
@@ -2736,6 +2749,7 @@ fn reader_failure(outcome: Option<&ReaderOutcome>, stream: &str) -> Option<Strin
         ReaderKind::Closed => return Some(format!("{stream} reader closed before EOF")),
         ReaderKind::ReadFailed => "read failed",
         ReaderKind::DeliverFailed => "delivery failed",
+        ReaderKind::Oversized => "oversized input",
         ReaderKind::Panicked => "panicked",
     };
     Some(match &outcome.detail {
@@ -2992,6 +3006,34 @@ fn spawn_and_wait(
         if let Err(diag) = await_readers(handles, READER_GRACE, label, &gate) {
             causes.push(diag.message);
         }
+        // Outcomes may have been reported while cleanup was running; a reader
+        // failure discovered here must not be masked by a clean termination.
+        if let Some(rx) = &stdout_rx {
+            poll_reader_outcome(rx, &mut stdout_outcome);
+        }
+        if let Some(rx) = &stderr_rx {
+            poll_reader_outcome(rx, &mut stderr_outcome);
+        }
+        // Closed outcomes are expected after revocation; only hard reader
+        // failures discovered during cleanup are new causes here.
+        let late_failure = [(&stdout_outcome, "stdout"), (&stderr_outcome, "stderr")]
+            .iter()
+            .find_map(|(outcome, stream)| match outcome {
+                Some(ReaderOutcome {
+                    kind:
+                        ReaderKind::ReadFailed
+                        | ReaderKind::DeliverFailed
+                        | ReaderKind::Oversized
+                        | ReaderKind::Panicked,
+                    ..
+                }) => reader_failure(outcome.as_ref(), stream),
+                _ => None,
+            });
+        if let Some(failure) = late_failure
+            && !causes.contains(&failure)
+        {
+            causes.push(failure);
+        }
     }
     #[cfg(not(windows))]
     {
@@ -3017,6 +3059,18 @@ fn spawn_and_wait(
         format!("cleanup incomplete for {label}: {}", causes.join("; ")),
     ))
 }
+
+/// Suppresses stream-derived effects from an incomplete capture, preserving only
+/// the registered masks (the shared redactor registry is untouched, so masks
+/// registered before revocation stay registered).
+fn suppress_incomplete_effects(effects: &mut CommandEffects) {
+    let masks = std::mem::take(&mut effects.masks);
+    *effects = CommandEffects {
+        masks,
+        ..CommandEffects::default()
+    };
+}
+
 fn wait_status_to_outcome(wait: WaitStatus, label: &str, effects: CommandEffects) -> ActionOutcome {
     match wait {
         WaitStatus::Exited(code) => ActionOutcome {
@@ -3025,6 +3079,7 @@ fn wait_status_to_outcome(wait: WaitStatus, label: &str, effects: CommandEffects
             cancelled: false,
             effects,
             message: (code != 0).then(|| format!("{label} exited with status {code}")),
+            capture_incomplete: false,
         },
         WaitStatus::TimedOut => ActionOutcome {
             code: 124,
@@ -3032,6 +3087,7 @@ fn wait_status_to_outcome(wait: WaitStatus, label: &str, effects: CommandEffects
             cancelled: false,
             effects,
             message: Some(format!("{label} timed out")),
+            capture_incomplete: false,
         },
         WaitStatus::Cancelled => ActionOutcome {
             code: 130,
@@ -3039,6 +3095,7 @@ fn wait_status_to_outcome(wait: WaitStatus, label: &str, effects: CommandEffects
             cancelled: true,
             effects,
             message: Some(format!("{label} cancelled")),
+            capture_incomplete: false,
         },
     }
 }
@@ -3104,8 +3161,13 @@ fn run_action(req: &ActionRequest<'_>) -> Result<ActionOutcome, Diagnostic> {
         }
     };
 
-    let file_effects = cmd_files.read_effects()?;
-    outcome.effects.merge(file_effects);
+    // Incomplete Windows capture (revoked before EOF): command-file ingestion is
+    // suppressed together with the already-suppressed stream effects. Masks are
+    // preserved in both cases (redactor registry is never rolled back).
+    if !outcome.capture_incomplete {
+        let file_effects = cmd_files.read_effects()?;
+        outcome.effects.merge(file_effects);
+    }
     for secret in &outcome.effects.masks {
         req.opts.redactor.register(secret);
     }
@@ -3186,6 +3248,7 @@ fn run_vaeljs_action(
             masks: Vec::new(),
         },
         message: None,
+        capture_incomplete: false,
     })
 }
 
@@ -3235,10 +3298,23 @@ fn run_process_action(
     }
     let effects = Arc::new(Mutex::new(CommandEffects::default()));
     let wait = spawn_and_wait(cmd, timeout_secs, cancel, &label, &effects, opts)?;
-    let collected = effects
+    let mut collected = effects
         .lock()
         .map_or_else(|_| CommandEffects::default(), |g| g.clone());
-    Ok(wait_status_to_outcome(wait, &label, collected))
+    // Windows incomplete capture: on timeout/cancel the output gate was revoked
+    // before EOF, so capture may be truncated (e.g. an early set-output accepted
+    // while a later add-mask was cut off). Suppress stream-derived effects --
+    // registered masks are preserved -- and tell the caller to skip command-file
+    // ingestion, whose effects would be equally partial. The TimedOut/Cancelled
+    // outcome itself is unchanged. No other platform changes behaviour.
+    let capture_incomplete =
+        cfg!(windows) && matches!(wait, WaitStatus::TimedOut | WaitStatus::Cancelled);
+    if capture_incomplete {
+        suppress_incomplete_effects(&mut collected);
+    }
+    let mut outcome = wait_status_to_outcome(wait, &label, collected);
+    outcome.capture_incomplete = capture_incomplete;
+    Ok(outcome)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3344,6 +3420,7 @@ fn run_portable_script(
         cancelled: false,
         effects: collected,
         message: (code != 0).then(|| format!("portable script exited with status {code}")),
+        capture_incomplete: false,
     })
 }
 
@@ -3632,37 +3709,122 @@ jobs:
         command_with_parent_path(cmd)
     }
 
-    /// Locates the deterministic descendant-fixture binary built alongside the
-    /// test binary (`target/<profile>/vh-test-descendant[.exe]`; test binaries
-    /// live in `target/<profile>/deps/`).
-    #[cfg(windows)]
-    fn descendant_helper_exe() -> PathBuf {
-        let exe = std::env::current_exe().expect("current test exe");
-        let dir = exe
-            .parent()
-            .and_then(Path::parent)
-            .expect("test exe parent layouts");
-        let helper = dir.join("vh-test-descendant.exe");
-        assert!(
-            helper.is_file(),
-            "descendant helper not built at {} (cargo test should build package bins)",
-            helper.display()
-        );
-        helper
+    /// Deterministic descendant fixture, run by re-invoking this test binary
+    /// (`current_exe --exact executor::tests::descendant_helper_entry --ignored
+    /// --nocapture -- <role args>`): no shipped fixture binary exists, so
+    /// `cargo test -p vaelhearth-runtime --lib` alone always builds the helper.
+    /// Roles: `descendant <pid-file> <seconds>` (writes its own pid, announces
+    /// readiness, sleeps holding inherited stdout/stderr) and
+    /// `parent <pid-file> <mode> <seconds>` (spawns the descendant with inherited
+    /// stdout/stderr, waits for the pid handshake, then waits
+    /// (`wait-ready`) or exits (`leader-exits-first`)). The entry exits the
+    /// process directly, so libtest prints no epilogue into the captured pipes.
+    #[test]
+    #[ignore = "descendant fixture helper: spawn via current_exe with --exact descendant_helper_entry --ignored --nocapture -- <role args>"]
+    fn descendant_helper_entry() {
+        let argv: Vec<String> = std::env::args().collect();
+        let Some(sep) = argv.iter().position(|arg| arg == "--") else {
+            return;
+        };
+        let custom = &argv[sep + 1..];
+        if custom.is_empty() {
+            return;
+        }
+        std::process::exit(descendant_helper_main(custom));
     }
 
-    /// Builds the native fixture leader: it spawns the descendant with explicitly
-    /// inherited stdout/stderr, waits for the descendant's own pid handshake, then
-    /// either waits for it (`wait-ready`) or exits (`leader-exits-first`).
+    #[cfg(any(windows, test))]
+    #[allow(clippy::zombie_processes)] // leader-exits-first intentionally leaves the descendant running
+    fn descendant_helper_main(args: &[String]) -> i32 {
+        fn write_pid_file(path: &Path) {
+            let mut file = std::fs::File::create(path).expect("create pid file");
+            let _ = writeln!(file, "{}", std::process::id());
+            let _ = file.sync_all();
+        }
+        fn wait_pid_handshake(path: &Path) -> bool {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Ok(text) = std::fs::read_to_string(path)
+                    && text.trim().parse::<u32>().is_ok()
+                {
+                    return true;
+                }
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        match args.first().map(String::as_str) {
+            Some("descendant") if args.len() == 3 => {
+                let Ok(seconds) = args[2].parse::<u64>() else {
+                    return 2;
+                };
+                write_pid_file(Path::new(&args[1]));
+                let mut stdout = std::io::stdout().lock();
+                let _ = writeln!(stdout, "descendant-ready {}", std::process::id());
+                let _ = stdout.flush();
+                let mut stderr = std::io::stderr().lock();
+                let _ = writeln!(stderr, "descendant-ready-stderr {}", std::process::id());
+                let _ = stderr.flush();
+                std::thread::sleep(Duration::from_secs(seconds));
+                0
+            }
+            Some("parent") if args.len() == 4 => {
+                let Ok(_seconds) = args[3].parse::<u64>() else {
+                    return 2;
+                };
+                let pid_file = Path::new(&args[1]);
+                let exe = std::env::current_exe().expect("current exe");
+                let mut descendant = std::process::Command::new(exe)
+                    .args([
+                        "--exact",
+                        "executor::tests::descendant_helper_entry",
+                        "--ignored",
+                        "--nocapture",
+                        "--",
+                        "descendant",
+                        args[1].as_str(),
+                        args[3].as_str(),
+                    ])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::inherit())
+                    .stderr(std::process::Stdio::inherit())
+                    .spawn()
+                    .expect("spawn descendant helper");
+                if !wait_pid_handshake(pid_file) {
+                    let _ = descendant.kill();
+                    return 2;
+                }
+                match args[2].as_str() {
+                    "wait-ready" => descendant
+                        .wait()
+                        .map_or(1, |status| status.code().unwrap_or(1)),
+                    "leader-exits-first" => 0,
+                    _ => 2,
+                }
+            }
+            _ => 2,
+        }
+    }
+
+    /// Builds the native fixture leader by re-invoking this test binary; paths
+    /// are passed as argv (no shell), so spaces cannot break the invocation.
     #[cfg(windows)]
     fn descendant_helper_command(
         cwd: &Path,
         pid_path: &Path,
         mode: &str,
     ) -> neotales_exec::Command {
+        let exe = std::env::current_exe().expect("current test exe");
         command_with_parent_path(
-            neotales_exec::Command::new(descendant_helper_exe())
+            neotales_exec::Command::new(exe)
                 .args([
+                    "--exact",
+                    "executor::tests::descendant_helper_entry",
+                    "--ignored",
+                    "--nocapture",
+                    "--",
                     "parent",
                     pid_path.as_os_str().to_str().expect("pid path utf8"),
                     mode,
@@ -3694,7 +3856,7 @@ jobs:
     /// way is a panic, never silently treated as dead.
     #[cfg(windows)]
     fn pid_alive(pid: u32) -> bool {
-        let status = std::process::Command::new("powershell")
+        let mut probe = std::process::Command::new("powershell")
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -3704,8 +3866,24 @@ jobs:
                      {{ exit 0 }} else {{ exit 3 }}"
                 ),
             ])
-            .status()
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
             .expect("pid probe failed to launch");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let status = loop {
+            match probe.try_wait().expect("pid probe poll") {
+                Some(status) => break status,
+                None => {
+                    if Instant::now() >= deadline {
+                        let _ = probe.kill();
+                        panic!("pid probe timed out for {pid}");
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        };
         match status.code() {
             Some(0) => true,
             Some(3) => false,
@@ -3857,6 +4035,27 @@ jobs:
             Duration::from_secs(2),
         )
         .unwrap();
+    }
+
+    /// Incomplete-capture suppression clears every stream-derived effect while
+    /// preserving registered masks.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn suppress_incomplete_effects_preserves_only_masks() {
+        let mut effects = CommandEffects {
+            masks: vec!["secret-1".to_owned(), "secret-2".to_owned()],
+            ..CommandEffects::default()
+        };
+        effects.env.insert("KEY".to_owned(), "value".to_owned());
+        effects.outputs.insert("early".to_owned(), "yes".to_owned());
+        effects.state.insert("STATE".to_owned(), "value".to_owned());
+        effects.paths.push("some/path".to_owned());
+        suppress_incomplete_effects(&mut effects);
+        assert_eq!(effects.masks, vec!["secret-1", "secret-2"]);
+        assert!(effects.env.is_empty());
+        assert!(effects.outputs.is_empty());
+        assert!(effects.state.is_empty());
+        assert_eq!(effects.paths, Vec::<String>::new());
     }
 
     /// The bounded reap polls to completion or times out within the grace period.
@@ -4142,13 +4341,35 @@ jobs:
             Some("v")
         );
 
-        let (sink, calls) = make_sink();
-        let (gate, _, _) = test_gate(Some(sink), Duration::from_millis(60));
-        let mut oversize = vec![b'a'; 70_000];
-        oversize.extend_from_slice(b"\nafter\n");
-        let outcome = run_reader(&oversize, &gate);
-        assert_eq!(outcome.kind, ReaderKind::Eof);
-        assert_eq!(calls.lock().unwrap().concat(), b"after\n");
+        for (label, data) in [
+            ("oversized ordinary line", {
+                let mut data = vec![b'a'; 70_000];
+                data.extend_from_slice(b"\nafter\n");
+                data
+            }),
+            ("oversized set-output command", {
+                let mut data = b"::set-output name=k::".to_vec();
+                data.extend_from_slice(&vec![b'v'; 70_000]);
+                data.push(b'\n');
+                data
+            }),
+            ("oversized unterminated line at EOF", vec![b'a'; 70_000]),
+        ] {
+            let (sink, calls) = make_sink();
+            let (gate, effects, _) = test_gate(Some(sink), Duration::from_millis(60));
+            let outcome = run_reader(&data, &gate);
+            assert_eq!(outcome.kind, ReaderKind::Oversized, "{label}");
+            let detail = outcome.detail.expect("oversized detail");
+            assert!(detail.contains("oversized"), "{label}: {detail}");
+            assert!(
+                calls.lock().unwrap().is_empty(),
+                "{label}: nothing may be forwarded"
+            );
+            assert!(
+                effects.lock().unwrap().outputs.is_empty(),
+                "{label}: no effects may be accepted from an oversized line"
+            );
+        }
 
         let (sink, calls) = make_sink();
         let (gate, _, _) = test_gate(Some(sink), Duration::from_millis(60));
