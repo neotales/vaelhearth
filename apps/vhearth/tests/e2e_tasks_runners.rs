@@ -2251,6 +2251,20 @@ fn descendant_helper_main(args: &[String]) -> i32 {
                 _ => 2,
             }
         }
+        Some("emit-block") if args.len() == 3 => {
+            let Ok(seconds) = args[2].parse::<u64>() else {
+                return 2;
+            };
+            write_pid_file(Path::new(&args[1]));
+            let mut stdout = std::io::stdout().lock();
+            let _ = writeln!(stdout, "::add-mask::early-secret");
+            let _ = writeln!(stdout, "early-secret");
+            let _ = writeln!(stdout, "accepted-line");
+            let _ = writeln!(stdout, "::add-mask::queued-secret");
+            let _ = stdout.flush();
+            std::thread::sleep(Duration::from_secs(seconds));
+            0
+        }
         _ => 2,
     }
 }
@@ -2319,6 +2333,18 @@ tasks:
     assert!(
         !stdout.contains("fromfile"),
         "command-file effects must be suppressed on incomplete capture: {stdout}"
+    );
+    // Positive controls: the scrubbed secret line was actually delivered before
+    // revocation, and the descendant actually started (its stderr handshake
+    // line is in the watchdog stderr file, not the JSON stdout).
+    assert!(
+        stdout.contains("[REDACTED]"),
+        "pre-revocation scrubbed output must appear: {stdout}"
+    );
+    let stderr = String::from_utf8_lossy(&timed.stderr);
+    assert!(
+        stderr.contains("descendant-ready-stderr"),
+        "descendant must have started before cutoff: {stderr}"
     );
     assert!(
         elapsed >= std::time::Duration::from_secs(2),
@@ -2392,6 +2418,13 @@ jobs:
     assert!(
         !stdout.contains("fromfile"),
         "command-file effects must be suppressed on cancellation: {stdout}"
+    );
+    // Positive control: the slow cell's descendant actually started before the
+    // fail-fast cancellation (its stderr handshake line is in the stderr file).
+    let stderr = String::from_utf8_lossy(&timed.stderr);
+    assert!(
+        stderr.contains("descendant-ready-stderr"),
+        "slow descendant must have started before cutoff: {stderr}"
     );
     assert!(
         elapsed >= std::time::Duration::from_secs(1),
