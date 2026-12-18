@@ -298,7 +298,7 @@ async function timeoutCase(
   const dir = newCase(`timeout-${label}`, manifest);
   const t0 = Date.now();
   const elapsed = (): number => Date.now() - t0;
-  const child = spawn(VH_BIN, ["run", "slow"], {
+  const child = spawn(VH_BIN, ["--format", "json", "run", "slow"], {
     cwd: dir,
     env: { ...process.env, ...xdgEnv(dir) },
     stdio: ["ignore", "pipe", "pipe"],
@@ -391,6 +391,8 @@ async function timeoutCase(
     configuredTimeoutMs: 1000,
     vhElapsedMs,
     exitCode,
+    stdoutHasTimedOutOutcome: out.includes('"outcome": "timed_out"'),
+    stdoutHasExitCode124: out.includes('"exit_code": 124'),
     processes: [...seen.values()].sort((a, b) => a.firstMs - b.firstMs),
     pingAliveAfterVhExit: [...alivePingPids],
     polls,

@@ -2,12 +2,15 @@ name: Windows Repro (test-only)
 
 # TEST-ONLY diagnostic workflow. Lives solely on the `windows-runner-repro`
 # branch and runs only for pushes to that branch, PRs targeting
-# `prototypes` from it, or manual dispatch. It is deliberately non-gating:
-# the job succeeds when evidence was captured; the existing e2e outcomes are
-# recorded as data (continue-on-error), never hidden. No secrets, no writes
-# beyond the runner workspace, permissions are read-only, and every job is
-# hard-capped by timeout-minutes. This workflow must not be merged as-is;
-# see /home/dev/work/.tmp/vaelhearth-win-debug/repro.md for findings.
+# `prototypes` from it, or manual dispatch. The five pre-existing e2e tests
+# run unchanged with continue-on-error (portable-append failures are
+# expected until the separate rs-exec fix), while the new Windows watchdog
+# tests (merged pinned f1d278c) are targeted explicitly and gate the job:
+# if they fail to run or fail, the job fails after evidence upload. No
+# secrets, no writes beyond the runner workspace, permissions are
+# read-only, and every job is hard-capped by timeout-minutes. This workflow
+# must not be merged as-is; see
+# /home/dev/work/.tmp/vaelhearth-win-debug/repro.md for findings.
 
 on:
   push:
@@ -158,6 +161,24 @@ jobs:
           REPRO_WORK: ${{ github.workspace }}\repro-work
         run: vjs eng/windows-repro.vts
 
+      # New Windows watchdog coverage from pinned f1d278c. Targeted by name
+      # so it cannot be silently filtered to zero: verify the step log shows
+      # the named tests ran (see repro.md). These gate the job via the
+      # final gate step below.
+      - name: Run new Windows watchdog e2e test (targeted)
+        id: watchdog_e2e
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          cargo test --locked -p vhearth --test e2e_tasks_runners --target ${{ matrix.target }} -- e2e_timeout_leader_exit_descendant_terminated --exact --nocapture --test-threads=1
+
+      - name: Run runtime watchdog unit tests (targeted)
+        id: watchdog_unit
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          cargo test --locked -p vaelhearth-runtime --lib --target ${{ matrix.target }} -- windows_timeout_terminates_grandchild_holding_pipes windows_cancellation_terminates_grandchild_holding_pipes windows_leader_exit_first_deadline_terminates_descendant supervised_child_reports_leader_exit_code termination_failure_returns_diagnostic reap_bounded_times_out_and_succeeds await_reader_times_out_on_blocked_reader await_reader_joins_finished_reader --nocapture --test-threads=1
+
       - name: Run the five existing failing e2e tests (unchanged)
         id: existing_e2e
         continue-on-error: true
@@ -178,13 +199,32 @@ jobs:
         shell: pwsh
         env:
           EXISTING_E2E_OUTCOME: ${{ steps.existing_e2e.outcome }}
+          WATCHDOG_E2E_OUTCOME: ${{ steps.watchdog_e2e.outcome }}
+          WATCHDOG_UNIT_OUTCOME: ${{ steps.watchdog_unit.outcome }}
         run: |
           $ErrorActionPreference = "Continue"
           "## Windows repro diagnostics ($env:RUNNER_ARCH, ${{ matrix.target }})" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
-          "Existing five e2e tests outcome: **$env:EXISTING_E2E_OUTCOME** (see the step log; unchanged tests, serial). Full evidence is in the summary.json artifact." | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          "Watchdog e2e outcome: **$env:WATCHDOG_E2E_OUTCOME**; watchdog unit outcome: **$env:WATCHDOG_UNIT_OUTCOME**; existing five e2e outcome: **$env:EXISTING_E2E_OUTCOME** (unchanged tests, serial; append failures expected until the rs-exec fix). Full evidence is in the summary.json artifact." | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
           $summary = Join-Path $PWD "repro-work\summary.json"
           if (Test-Path $summary) {
             "``````json" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
             Get-Content $summary | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
             "``````" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
           }
+
+      # Gate only on the new watchdog steps (including "did not run":
+      # outcome != success covers failure/cancelled/skipped). The existing
+      # five-test step stays non-gating: portable-append failures are
+      # expected until the separate rs-exec fix lands.
+      - name: Gate on watchdog tests
+        if: always()
+        shell: pwsh
+        env:
+          WATCHDOG_E2E_OUTCOME: ${{ steps.watchdog_e2e.outcome }}
+          WATCHDOG_UNIT_OUTCOME: ${{ steps.watchdog_unit.outcome }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ($env:WATCHDOG_E2E_OUTCOME -ne "success" -or $env:WATCHDOG_UNIT_OUTCOME -ne "success") {
+            throw "watchdog tests did not pass (e2e=$env:WATCHDOG_E2E_OUTCOME unit=$env:WATCHDOG_UNIT_OUTCOME)"
+          }
+          Write-Host "watchdog tests passed (e2e=$env:WATCHDOG_E2E_OUTCOME unit=$env:WATCHDOG_UNIT_OUTCOME)"
