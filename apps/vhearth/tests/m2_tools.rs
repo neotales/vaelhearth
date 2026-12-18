@@ -18,6 +18,16 @@ fn run_vh(cwd: &Path, data: &Path, args: &[&str]) -> Output {
         .unwrap()
 }
 
+/// Platform member/destination name for a logical binary: a real native `.exe`
+/// on Windows (compiled below), the bare name elsewhere.
+fn platform_bin_name(bin: &str) -> String {
+    if cfg!(windows) {
+        format!("{bin}.exe")
+    } else {
+        bin.to_owned()
+    }
+}
+
 fn create_tool_archive(
     dir: &Path,
     filename: &str,
@@ -30,22 +40,39 @@ fn create_tool_archive(
     let mut builder = tar::Builder::new(enc);
 
     #[cfg(windows)]
-    let (member, script) = (
-        format!("{bin_name}.cmd"),
-        format!("@echo off\r\necho {output_msg}\r\n"),
-    );
+    let (member, payload) = {
+        // Realistic Windows fixture: an actual native PE executable compiled
+        // with rustc (available wherever cargo test runs), not a .cmd script.
+        // A bare-name selector matches `name.exe`; the installed destination
+        // keeps the suffix when binaries use the explicit platform name.
+        let src = dir.join(format!("{bin_name}-fixture.rs"));
+        std::fs::write(
+            &src,
+            format!("fn main() {{ println!(\"{output_msg}\"); }}\n"),
+        )
+        .unwrap();
+        let exe_path = dir.join(format!("{bin_name}.exe"));
+        let status = Command::new("rustc")
+            .arg(&src)
+            .arg("-o")
+            .arg(&exe_path)
+            .status()
+            .expect("rustc to compile the windows fixture exe");
+        assert!(status.success(), "rustc fixture compile failed");
+        (format!("{bin_name}.exe"), std::fs::read(&exe_path).unwrap())
+    };
     #[cfg(not(windows))]
-    let (member, script) = (
+    let (member, payload) = (
         bin_name.to_owned(),
-        format!("#!/bin/sh\necho {output_msg}\n"),
+        format!("#!/bin/sh\necho {output_msg}\n").into_bytes(),
     );
 
     let mut header = tar::Header::new_gnu();
-    header.set_size(script.len() as u64);
+    header.set_size(payload.len() as u64);
     header.set_mode(0o755);
     header.set_cksum();
     builder
-        .append_data(&mut header, member, script.as_bytes())
+        .append_data(&mut header, member, payload.as_slice())
         .unwrap();
     builder.finish().unwrap();
     let enc = builder.into_inner().unwrap();
@@ -75,10 +102,11 @@ tools:
     version: 1.2.3
     url: {}
     sha256: "{}"
-    binaries: ["greeter"]
+    binaries: ["{}"]
 "#,
         serde_json::to_string(&archive.display().to_string()).unwrap(),
-        sha
+        sha,
+        platform_bin_name("greeter")
     );
     std::fs::write(dir.path().join("vaelenv.yaml"), manifest).unwrap();
 
@@ -231,7 +259,7 @@ tasks:
         version: "0.2.0",
         url: {},
         sha256: "{}",
-        binaries: ["mybin"],
+        binaries: ["{}"],
       }});
       const resolved = whichTool("mybin");
       if (!status.installed || !resolved) {{
@@ -241,7 +269,8 @@ tasks:
       writeTextFile("tool-out.txt", out.text().trim());
 "#,
         serde_json::to_string(&archive.display().to_string()).unwrap(),
-        sha
+        sha,
+        platform_bin_name("mybin")
     );
     std::fs::write(dir.path().join("vaelenv.yaml"), manifest).unwrap();
 
@@ -253,6 +282,7 @@ tasks:
     );
 
     let archive_str = archive.display().to_string();
+    let self_bin = platform_bin_name("mybin");
     let self_use = run_vh(
         dir.path(),
         data.path(),
@@ -267,7 +297,7 @@ tasks:
             "--sha256",
             &sha,
             "--bin",
-            "mybin",
+            &self_bin,
         ],
     );
     assert!(
@@ -434,7 +464,8 @@ fn cross_platform_targets_os_skip_raw_and_aqua_local_registry() {
     std::fs::write(
         dir.path().join("aqua-reg/pkgs/acme/acme-cli/registry.yaml"),
         format!(
-            "packages:\n  - type: http\n    repo_owner: acme\n    repo_name: acme-cli\n    url: \"{aqua_file_url}\"\n    format: tar.gz\n    files:\n      - name: acme-cli\n",
+            "packages:\n  - type: http\n    repo_owner: acme\n    repo_name: acme-cli\n    url: \"{aqua_file_url}\"\n    format: tar.gz\n    files:\n      - name: {}\n",
+            platform_bin_name("acme-cli")
         ),
     )
     .unwrap();
@@ -521,11 +552,12 @@ export default defineConfig({{
       apiBase: "{api_base}",
       libc: "musl",
       exclude: ["*gnu*"],
-      binaries: ["hello"],
+      binaries: ["{bin}"],
     }},
   ],
 }});
-"#
+"#,
+            bin = platform_bin_name("hello")
         ),
     )
     .unwrap();
@@ -581,16 +613,18 @@ fn multicall_shims_and_shell_hook_switch_paths_without_pollution() {
     std::fs::write(
         proj_a.join("vaelenv.yaml"),
         format!(
-            "format_version: 1\ntools:\n  - id: shimtool\n    version: \"1.0.0\"\n    url: {}\n    sha256: \"{sha_a}\"\n    binaries: [shimtool]\n",
-            serde_json::to_string(&arch_a.display().to_string()).unwrap()
+            "format_version: 1\ntools:\n  - id: shimtool\n    version: \"1.0.0\"\n    url: {}\n    sha256: \"{sha_a}\"\n    binaries: [{bin}]\n",
+            serde_json::to_string(&arch_a.display().to_string()).unwrap(),
+            bin = platform_bin_name("shimtool")
         ),
     )
     .unwrap();
     std::fs::write(
         proj_b.join("vaelenv.yaml"),
         format!(
-            "format_version: 1\ntools:\n  - id: shimtool\n    version: \"2.0.0\"\n    url: {}\n    sha256: \"{sha_b}\"\n    binaries: [shimtool]\n",
-            serde_json::to_string(&arch_b.display().to_string()).unwrap()
+            "format_version: 1\ntools:\n  - id: shimtool\n    version: \"2.0.0\"\n    url: {}\n    sha256: \"{sha_b}\"\n    binaries: [{bin}]\n",
+            serde_json::to_string(&arch_b.display().to_string()).unwrap(),
+            bin = platform_bin_name("shimtool")
         ),
     )
     .unwrap();
