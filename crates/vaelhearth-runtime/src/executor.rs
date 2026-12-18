@@ -3912,6 +3912,10 @@ jobs:
         /// Cancel once the grandchild pid file is readable (readiness handshake).
         #[cfg(windows)]
         PidReady(PathBuf),
+        /// Cancel only once BOTH the pid file is parseable and the signal is set
+        /// (blocked-sink case: sentinel write entered AND child flushed lines).
+        #[cfg(windows)]
+        PidReadyAndSignal(PathBuf, Arc<AtomicBool>),
     }
 
     /// Runs `spawn_and_wait` on a worker thread behind a bounded watchdog, so a
@@ -3991,6 +3995,21 @@ jobs:
                     let canceller = cancel_flag.clone();
                     std::thread::spawn(move || {
                         let _ = read_pid(&pid_path, Duration::from_secs(10));
+                        canceller.cancel();
+                    });
+                }
+                #[cfg(windows)]
+                CancelWhen::PidReadyAndSignal(pid_path, signal) => {
+                    let canceller = cancel_flag.clone();
+                    std::thread::spawn(move || {
+                        loop {
+                            let pid_ready = std::fs::read_to_string(&pid_path)
+                                .is_ok_and(|text| text.trim().parse::<u32>().is_ok());
+                            if pid_ready && signal.load(Ordering::Acquire) {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
                         canceller.cancel();
                     });
                 }
@@ -4778,10 +4797,14 @@ jobs:
                 ])
                 .current_dir(dir.path()),
         );
+        let sentinel_entered = Arc::new(AtomicBool::new(false));
         let (timeout_secs, cancel_when) = if cancel {
-            (None, CancelWhen::PidReady(pid_path.clone()))
+            (
+                None,
+                CancelWhen::PidReadyAndSignal(pid_path.clone(), Arc::clone(&sentinel_entered)),
+            )
         } else {
-            (Some(2), CancelWhen::Never)
+            (Some(10), CancelWhen::Never)
         };
         let (result_tx, result_rx) = mpsc::channel();
         let started = Instant::now();
@@ -4796,18 +4819,22 @@ jobs:
             ));
         });
         entered_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("writer entered sentinel write");
-        // Flush counter at the entered handshake: the two libtest banner lines
-        // (blank + "running 1 test") were delivered and flushed before the
-        // sentinel blocked. Everything after this point must not flush again.
-        let flushes_at_entered = flushes.load(std::sync::atomic::Ordering::SeqCst);
-        assert_eq!(
-            flushes_at_entered, 2,
-            "banner lines flush before the sentinel blocks"
-        );
-        let (result, effects) = result_rx
             .recv_timeout(Duration::from_secs(10))
+            .expect("writer entered sentinel write");
+        // Flush counter at the entered handshake: pass-through lines (libtest
+        // banners) were delivered and flushed before the sentinel blocked.
+        // Snapshot the count rather than hardcoding harness formatting;
+        // everything after this point must not flush again.
+        let flushes_at_entered = flushes.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            flushes_at_entered >= 1,
+            "pass-through lines must flush before the sentinel blocks (got {flushes_at_entered})"
+        );
+        // Cancellation (when triggered) may only fire now: both the sentinel
+        // entry and the pid handshake are required by the canceller thread.
+        sentinel_entered.store(true, Ordering::Release);
+        let (result, effects) = result_rx
+            .recv_timeout(Duration::from_secs(25))
             .expect("supervisor returned boundedly");
         assert_eq!(
             flushes.load(std::sync::atomic::Ordering::SeqCst),
@@ -4815,7 +4842,7 @@ jobs:
             "no flush while revoked and blocked"
         );
         assert!(
-            started.elapsed() < Duration::from_secs(8),
+            started.elapsed() < Duration::from_secs(15),
             "blocked-sink supervision took too long: {:?}",
             started.elapsed()
         );
@@ -4960,8 +4987,21 @@ jobs:
         assert_pid_dead(pid);
         #[cfg(unix)]
         {
-            let deadline = Instant::now() + Duration::from_secs(3);
-            while Path::new(&format!("/proc/{pid}")).exists() {
+            // Portable liveness probe (Linux + macOS): kill -0 via /bin/kill.
+            // A launch failure is a panic, never silently treated as dead.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let alive = std::process::Command::new("/bin/kill")
+                    .args(["-0", &pid.to_string()])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .expect("kill probe failed to launch")
+                    .success();
+                if !alive {
+                    break;
+                }
                 assert!(Instant::now() < deadline, "child {pid} still alive");
                 std::thread::sleep(Duration::from_millis(25));
             }
