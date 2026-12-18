@@ -3,9 +3,9 @@ name: Windows Repro (test-only)
 # TEST-ONLY diagnostic workflow. Lives solely on the `windows-runner-repro`
 # branch and runs only for pushes to that branch, PRs targeting
 # `prototypes` from it, or manual dispatch. The five pre-existing e2e tests
-# run unchanged with continue-on-error (portable-append failures are
-# expected until the separate rs-exec fix), while the new Windows watchdog
-# tests (merged pinned f1d278c) are targeted explicitly and gate the job:
+# run unchanged with continue-on-error, while the new Windows watchdog
+# tests (merged pinned f1d278c..fcdbd22, incl. the rs-exec Git pin and the
+# in-test descendant fixture) are targeted explicitly and gate the job:
 # if they fail to run or fail, the job fails after evidence upload. No
 # secrets, no writes beyond the runner workspace, permissions are
 # read-only, and every job is hard-capped by timeout-minutes. This workflow
@@ -161,44 +161,19 @@ jobs:
           REPRO_WORK: ${{ github.workspace }}\repro-work
         run: vjs eng/windows-repro.vts
 
-      # New Windows watchdog coverage from pinned f1d278c + 5d72d7c.
-      # Targeted by name so it cannot be silently filtered to zero: verify
-      # the step log shows the named tests ran (see repro.md). The e2e test
-      # reaches its descendant fixture via CARGO_BIN_EXE_vh-test-descendant
-      # (the vhearth bin built by the --bins step above and by cargo test
-      # itself); the unit tests need the explicit fixture build below.
+      # New Windows watchdog coverage from pinned f1d278c + 5d72d7c +
+      # fcdbd22. Targeted by name so it cannot be silently filtered to
+      # zero: verify the step log shows the named tests ran with nonzero
+      # counts (see repro.md). Since fcdbd22 the descendant fixture is
+      # in-test (descendant_helper_entry, re-invoked via current_exe);
+      # there is no standalone fixture binary to build or stage.
       # These gate the job via the final gate step.
-      - name: Run new Windows watchdog e2e test (targeted)
+      - name: Run new Windows watchdog e2e tests (targeted)
         id: watchdog_e2e
         continue-on-error: true
         shell: pwsh
         run: |
-          cargo test --locked -p vhearth --test e2e_tasks_runners --target ${{ matrix.target }} -- e2e_timeout_leader_exit_descendant_terminated --exact --nocapture --test-threads=1
-
-      # The runtime watchdog unit tests spawn the deterministic descendant
-      # fixture binary located relative to the test exe (its parent's
-      # parent) and assert it exists there. `cargo test --lib` alone does
-      # not guarantee package bins are built, and cargo/rust-cache lay the
-      # lib test exe out under build/vaelhearth-runtime/<hash>/... (not
-      # deps/), so: build the fixture explicitly, compile the test exe,
-      # then stage a copy of the fixture beside (and one level above)
-      # every built vaelhearth_runtime test exe before running them.
-      - name: Build descendant fixture binary (required by watchdog unit tests)
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          cargo build --locked -p vaelhearth-runtime --bin vh-test-descendant --target ${{ matrix.target }}
-          $fixture = "target\${{ matrix.target }}\debug\vh-test-descendant.exe"
-          if (-not (Test-Path $fixture)) { throw "descendant fixture not built: $fixture" }
-          Write-Host "fixture built: $fixture"
-          cargo test --locked -p vaelhearth-runtime --lib --target ${{ matrix.target }} --no-run
-          $testExes = Get-ChildItem -Path "target\${{ matrix.target }}\debug" -Recurse -Filter "vaelhearth_runtime-*.exe" -File
-          if (-not $testExes) { throw "lib test exe not found under target\${{ matrix.target }}\debug" }
-          foreach ($exe in $testExes) {
-            Copy-Item $fixture $exe.DirectoryName -Force
-            Copy-Item $fixture $exe.Directory.Parent.FullName -Force
-            Write-Host "fixture staged beside test exe: $($exe.FullName)"
-          }
+          cargo test --locked -p vhearth --test e2e_tasks_runners --target ${{ matrix.target }} -- e2e_timeout_leader_exit_descendant_terminated e2e_cancellation_suppresses_incomplete_capture --exact --nocapture --test-threads=1
 
       - name: Run runtime watchdog unit tests (targeted)
         id: watchdog_unit
@@ -232,7 +207,7 @@ jobs:
         run: |
           $ErrorActionPreference = "Continue"
           "## Windows repro diagnostics ($env:RUNNER_ARCH, ${{ matrix.target }})" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
-          "Watchdog e2e outcome: **$env:WATCHDOG_E2E_OUTCOME**; watchdog unit outcome: **$env:WATCHDOG_UNIT_OUTCOME**; existing five e2e outcome: **$env:EXISTING_E2E_OUTCOME** (unchanged tests, serial; append failures expected until the rs-exec fix). Full evidence is in the summary.json artifact." | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          "Watchdog e2e outcome: **$env:WATCHDOG_E2E_OUTCOME**; watchdog unit outcome: **$env:WATCHDOG_UNIT_OUTCOME**; existing five e2e outcome: **$env:EXISTING_E2E_OUTCOME** (unchanged tests, serial; outcomes recorded as-is at the fcdbd22 rs-exec pin). Full evidence is in the summary.json artifact." | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
           $summary = Join-Path $PWD "repro-work\summary.json"
           if (Test-Path $summary) {
             "``````json" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
@@ -242,8 +217,7 @@ jobs:
 
       # Gate only on the new watchdog steps (including "did not run":
       # outcome != success covers failure/cancelled/skipped). The existing
-      # five-test step stays non-gating: portable-append failures are
-      # expected until the separate rs-exec fix lands.
+      # five-test step stays non-gating and is recorded as evidence as-is.
       - name: Gate on watchdog tests
         if: always()
         shell: pwsh
