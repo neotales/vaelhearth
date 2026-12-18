@@ -89,3 +89,10 @@ unsafe_code = "forbid"
 [workspace.lints.clippy]
 all = "warn"
 pedantic = "warn"
+
+# Pinned rs-exec conversion API (try_into_std_for_spawn) for Windows hook-preserving
+# spawning; verified native on Windows CI run 50233800101. Supersedes the crates.io
+# alpha.3 builds of these two packages in this workspace's lockfile.
+[patch.crates-io]
+neotales-exec = { git = "https://github.com/neotales/rs-exec.git", rev = "0e2804e3bce353d179dcdeba645eeb3da53e5c4e" }
+neotales-exec-script = { git = "https://github.com/neotales/rs-exec.git", rev = "0e2804e3bce353d179dcdeba645eeb3da53e5c4e" }
