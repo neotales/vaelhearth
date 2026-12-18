@@ -4,7 +4,7 @@ name: Windows Repro (test-only)
 # branch and runs only for pushes to that branch, PRs targeting
 # `prototypes` from it, or manual dispatch. The five pre-existing e2e tests
 # run unchanged with continue-on-error, while the new Windows watchdog
-# tests (merged pinned f1d278c..cf00855, incl. direct rs-exec Git pins and
+# tests (merged pinned f1d278c..e1a737b, incl. direct rs-exec Git pins and
 # the in-test descendant fixture) are targeted explicitly and gate the job:
 # if they fail to run or fail, the job fails after evidence upload. No
 # secrets, no writes beyond the runner workspace, permissions are
