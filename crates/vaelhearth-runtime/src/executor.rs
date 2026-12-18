@@ -1950,38 +1950,6 @@ fn spawn_line_reader<R: Read + Send + 'static>(
     })
 }
 
-/// Rebuilds a [`std::process::Command`] from a [`neotales_exec::Command`] (Windows only).
-///
-/// `neotales-exec` alpha.3 exposes no conversion to a std command, and process-wrap
-/// job wrapping only accepts std commands, so the fields vh sets are copied through
-/// the public getters. The sole caller (`run_process_action`, via `spawn_supervised`)
-/// clears the wrapper environment first, so the rebuilt command starts from a cleared
-/// environment and then applies the wrapper's explicit entries. Current producers (raw
-/// argv tokens and the `neotales-run-script` builders) set only program, arguments,
-/// environment, and working directory -- temp-script paths are already argv entries.
-/// Not carried over: Windows raw-arg metadata (no current producer calls `raw_arg`),
-/// custom stdio, managed timeout/isolation overrides, and logger hooks. The hook gap
-/// needs an upstream conversion API in neotales-exec; see `spawn_supervised`.
-#[cfg(windows)]
-fn std_command_from(cmd: &neotales_exec::Command) -> std::process::Command {
-    let mut std_cmd = std::process::Command::new(cmd.get_program());
-    std_cmd.args(cmd.get_args()).env_clear();
-    for (key, value) in cmd.get_envs() {
-        match value {
-            Some(value) => {
-                std_cmd.env(key, value);
-            }
-            None => {
-                std_cmd.env_remove(key);
-            }
-        }
-    }
-    if let Some(dir) = cmd.get_current_dir() {
-        std_cmd.current_dir(dir);
-    }
-    std_cmd
-}
-
 /// How long tree termination may take to confirm every process is gone before
 /// `spawn_and_wait` reports a diagnostic instead of waiting further.
 const TERMINATE_GRACE: Duration = Duration::from_secs(2);
@@ -2018,21 +1986,26 @@ enum SupervisedChild {
 
 /// Spawns `cmd` in a Windows job object so the whole descendant tree can be terminated.
 ///
-/// Known gap: rebuilding a std command bypasses `neotales_exec::Command::spawn`, so
-/// registered global logger hooks do not fire for Windows tasks. vh itself registers
-/// none, but embedders using the neotales-exec audit hook lose visibility on Windows
-/// until neotales-exec exposes a faithful conversion/spawn extension (exact proposal
-/// sent for rs-exec coordination). This is a deliberate, documented replacement on
-/// Windows only; all other platforms keep using `Command::spawn` unchanged. When
-/// the upstream conversion lands, adoption must set `ignore_defaults(true)` on the
-/// command before converting, so inherited global managed policies stay inert
-/// exactly as alpha.3 `spawn` behaved (hearth enforces only its own timeout).
+/// Hook-preserving conversion adoption: piped stdio is configured on the
+/// neotales command, `ignore_defaults` makes inherited global managed policies
+/// inert exactly as alpha.3 `spawn` behaved (hearth enforces only its own
+/// timeout; explicit per-command policies would be rejected by conversion), and
+/// `try_into_std_for_spawn` then validates before firing logger hooks exactly
+/// once for this conversion. The returned std command is wrapped and spawned
+/// immediately, with no mutation in between. The caller-owned
+/// `temporary_file` metadata is explicitly discarded: hearth neither uses nor
+/// deletes temp script files, unchanged from alpha.3 `spawn` behaviour (the
+/// file itself is left in place).
 #[cfg(windows)]
-#[allow(clippy::needless_pass_by_value)] // ownership matches the plain spawn; conversion only reads getters
 fn spawn_supervised(cmd: neotales_exec::Command) -> std::io::Result<SupervisedChild> {
-    let mut std_cmd = std_command_from(&cmd);
-    std_cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut wrapped = process_wrap::std::CommandWrap::from(std_cmd);
+    let prepared = cmd
+        .ignore_defaults()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .try_into_std_for_spawn()
+        .map_err(|err| std::io::Error::other(err.to_string()))?;
+    let _temporary_file = prepared.temporary_file;
+    let mut wrapped = process_wrap::std::CommandWrap::from(prepared.command);
     wrapped.wrap(process_wrap::std::JobObject);
     wrapped.spawn().map(SupervisedChild::Job)
 }
@@ -4056,6 +4029,104 @@ jobs:
         assert!(effects.outputs.is_empty());
         assert!(effects.state.is_empty());
         assert_eq!(effects.paths, Vec::<String>::new());
+    }
+
+    /// Hook handoff adoption pattern: with active global managed defaults, a
+    /// conversion without `ignore_defaults` is rejected (typed, no hook), while
+    /// the production pattern (pipes configured, then `ignore_defaults`, then
+    /// `try_into_std_for_spawn`) converts and fires the hook exactly once.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn conversion_ignores_active_global_defaults_and_fires_hook_once() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_in_hook = Arc::clone(&seen);
+        let handle = neotales_exec::add_logger(move |view| {
+            seen_in_hook.lock().unwrap().push(format!(
+                "{} {:?}",
+                view.program.to_string_lossy(),
+                view.args
+            ));
+        });
+        let previous = neotales_exec::set_defaults(
+            neotales_exec::CommandDefaults::new()
+                .timeout(Duration::from_secs(60))
+                .isolate_process_tree(true),
+        );
+        let rejected = neotales_exec::Command::new("echo")
+            .arg("conversion-hook-token-rejected")
+            .try_into_std_for_spawn();
+        let accepted = neotales_exec::Command::new("echo")
+            .arg("conversion-hook-token-accepted")
+            .env_clear()
+            .env("VH_TEST_KEY", "VH_TEST_VALUE")
+            .ignore_defaults()
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .try_into_std_for_spawn();
+        neotales_exec::set_defaults(previous);
+        handle.detach();
+
+        assert!(matches!(
+            rejected,
+            Err(neotales_exec::Error::UnsupportedConversion {
+                reason: neotales_exec::UnsupportedConversion::Timeout(_),
+                ..
+            })
+        ));
+        let prepared = accepted.expect("ignore_defaults conversion must succeed");
+        assert_eq!(prepared.command.get_program(), "echo");
+        assert!(prepared.temporary_file.is_none());
+        let seen = seen.lock().unwrap();
+        assert_eq!(
+            seen.iter()
+                .filter(|entry| entry.contains("conversion-hook-token-accepted"))
+                .count(),
+            1,
+            "accepted conversion fires the hook exactly once: {seen:?}"
+        );
+        assert_eq!(
+            seen.iter()
+                .filter(|entry| entry.contains("conversion-hook-token-rejected"))
+                .count(),
+            0,
+            "rejected conversion fires no hook: {seen:?}"
+        );
+    }
+
+    /// Windows wiring: `spawn_and_wait` conversion (with `ignore_defaults`)
+    /// fires a registered global hook exactly once even while active global
+    /// managed defaults are installed, and the task still runs.
+    #[cfg(windows)]
+    #[test]
+    fn spawn_and_wait_conversion_fires_hook_once_under_global_defaults() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_in_hook = Arc::clone(&seen);
+        let handle = neotales_exec::add_logger(move |view| {
+            if view
+                .args
+                .iter()
+                .any(|arg| arg.to_string_lossy().contains("wiring-hook-token"))
+            {
+                seen_in_hook
+                    .lock()
+                    .unwrap()
+                    .push(view.program.to_string_lossy().into_owned());
+            }
+        });
+        let previous = neotales_exec::set_defaults(
+            neotales_exec::CommandDefaults::new().timeout(Duration::from_secs(60)),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let cmd = command_with_parent_path(
+            neotales_exec::Command::new("cmd")
+                .args(["/d", "/C", "echo wiring-hook-token"])
+                .current_dir(dir.path()),
+        );
+        let (status, _) = run_spawn_case(cmd, Some(10), &CancelWhen::Never);
+        neotales_exec::set_defaults(previous);
+        handle.detach();
+        assert!(matches!(status, WaitStatus::Exited(0)));
+        assert_eq!(seen.lock().unwrap().as_slice(), ["cmd"]);
     }
 
     /// The bounded reap polls to completion or times out within the grace period.

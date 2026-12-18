@@ -2200,8 +2200,7 @@ dependencies = [
 [[package]]
 name = "neotales-exec"
 version = "0.0.0-alpha.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bde927680444fbff99293c67de50bbd3c410159f0326c53db08b5b5f930da3cb"
+source = "git+https://github.com/neotales/rs-exec.git?rev=0e2804e3bce353d179dcdeba645eeb3da53e5c4e#0e2804e3bce353d179dcdeba645eeb3da53e5c4e"
 dependencies = [
  "neotales-args 0.0.0-alpha.1",
  "process-wrap",
@@ -2222,8 +2221,7 @@ dependencies = [
 [[package]]
 name = "neotales-exec-script"
 version = "0.0.0-alpha.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fb5a0ee5d4d81a02ab091700fe660df31701d9b6b0f257726fc223d3804d582e"
+source = "git+https://github.com/neotales/rs-exec.git?rev=0e2804e3bce353d179dcdeba645eeb3da53e5c4e#0e2804e3bce353d179dcdeba645eeb3da53e5c4e"
 dependencies = [
  "neotales-args 0.0.0-alpha.1",
  "neotales-dotenv",
