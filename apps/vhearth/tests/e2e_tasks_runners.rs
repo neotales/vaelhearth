@@ -2422,15 +2422,43 @@ jobs:
         v: [fail, slow]
     steps:
       - use: powershell
-        run: "if ($env:MATRIX_V -eq 'fail') {{ ping -n 3 127.0.0.1 | Out-Null; exit 1 }} else {{ Write-Output \"::set-output name=early::yes\"; Add-Content -Path $env:VH_OUTPUT -Value \"FILE_OUT=fromfile\"; Write-Output \"pre-cutoff-marker\"; & \"{exe_arg}\" --exact descendant_helper_entry --ignored --nocapture -- parent grandchild.pid wait-ready 30 | Out-Null }}"
+        run: "if ($env:MATRIX_V -eq 'fail') {{ $deadline = (Get-Date).AddSeconds(10); while ((-not (Test-Path grandchild.pid)) -and ((Get-Date) -lt $deadline)) {{ Start-Sleep -Milliseconds 50 }}; ping -n 2 127.0.0.1 | Out-Null; exit 1 }} else {{ Write-Output \"::set-output name=early::yes\"; Add-Content -Path $env:VH_OUTPUT -Value \"FILE_OUT=fromfile\"; Write-Output \"pre-cutoff-marker\"; & \"{exe_arg}\" --exact descendant_helper_entry --ignored --nocapture -- parent grandchild.pid wait-ready 30 | Out-Null }}"
 "#
         ),
     )
     .unwrap();
 
-    let started = Instant::now();
-    let (timed, _job_guard) = run_vh_watchdog(root, &["--format", "json", "job", "run", "cells"]);
-    let elapsed = started.elapsed();
+    // The watchdog runs on its own thread so this thread can synchronise on
+    // the slow cell's readiness handshake and measure cancellation latency
+    // from readiness, separately from startup and from the liveness probes
+    // below. The fail cell only fails after the pid file appears (plus its
+    // ~1s ping), so cancellation cannot fire before the slow cell is ready.
+    let (result_tx, result_rx) = std::sync::mpsc::channel();
+    let watchdog_root = root.to_path_buf();
+    std::thread::spawn(move || {
+        let _ = result_tx.send(run_vh_watchdog(
+            &watchdog_root,
+            &["--format", "json", "job", "run", "cells"],
+        ));
+    });
+    let pid_path = root.join("grandchild.pid");
+    let readiness_deadline = Instant::now() + std::time::Duration::from_secs(15);
+    let ready_at = loop {
+        if let Ok(text) = std::fs::read_to_string(&pid_path)
+            && text.trim().parse::<u32>().is_ok()
+        {
+            break Instant::now();
+        }
+        assert!(
+            Instant::now() < readiness_deadline,
+            "slow-cell readiness (pid file) was never observed"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    };
+    let (timed, _job_guard) = result_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("cancellation did not complete within 10s of readiness");
+    let cancel_latency = ready_at.elapsed();
     assert!(!timed.status.success(), "cells must fail");
     let stdout = String::from_utf8_lossy(&timed.stdout);
     assert!(
@@ -2458,13 +2486,16 @@ jobs:
         stderr.contains("descendant-ready-stderr"),
         "slow descendant must have started before cutoff: {stderr}"
     );
+    // Cancellation latency is measured from readiness (above), excluding
+    // startup and the PID probes below. The fail cell pings for ~1s after
+    // readiness before failing, so completion cannot be near-instant either.
     assert!(
-        elapsed >= std::time::Duration::from_secs(1),
-        "cancellation fired suspiciously early: {elapsed:?}"
+        cancel_latency >= std::time::Duration::from_millis(500),
+        "cancellation fired suspiciously early after readiness: {cancel_latency:?}"
     );
     assert!(
-        elapsed < std::time::Duration::from_secs(10),
-        "cancellation took too long: {elapsed:?}"
+        cancel_latency < std::time::Duration::from_secs(10),
+        "cancellation took too long after readiness: {cancel_latency:?}"
     );
 
     let pid_text = std::fs::read_to_string(root.join("grandchild.pid"))
