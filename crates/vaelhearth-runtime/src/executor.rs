@@ -1976,6 +1976,14 @@ fn std_command_from(cmd: &neotales_exec::Command) -> std::process::Command {
 /// `spawn_and_wait` reports a diagnostic instead of waiting further.
 const TERMINATE_GRACE: Duration = Duration::from_secs(2);
 
+/// How long a supervised (Windows) reader thread may take to finish after the
+/// process tree is gone before `spawn_and_wait` reports a diagnostic instead of
+/// joining it unboundedly. Job emptiness does not by itself guarantee reader
+/// completion: a reader can stall in an output callback, or a pipe write end can
+/// be inherited by a process outside the job.
+#[cfg(windows)]
+const READER_GRACE: Duration = Duration::from_secs(2);
+
 /// A spawned task child.
 ///
 /// Windows: the child runs in a `process-wrap` job object. The wrapper creates the
@@ -2005,7 +2013,10 @@ enum SupervisedChild {
 /// none, but embedders using the neotales-exec audit hook lose visibility on Windows
 /// until neotales-exec exposes a faithful conversion/spawn extension (exact proposal
 /// sent for rs-exec coordination). This is a deliberate, documented replacement on
-/// Windows only; all other platforms keep using `Command::spawn` unchanged.
+/// Windows only; all other platforms keep using `Command::spawn` unchanged. When
+/// the upstream conversion lands, adoption must set `ignore_defaults(true)` on the
+/// command before converting, so inherited global managed policies stay inert
+/// exactly as alpha.3 `spawn` behaved (hearth enforces only its own timeout).
 #[cfg(windows)]
 #[allow(clippy::needless_pass_by_value)] // ownership matches the plain spawn; conversion only reads getters
 fn spawn_supervised(cmd: neotales_exec::Command) -> std::io::Result<SupervisedChild> {
@@ -2072,18 +2083,24 @@ impl SupervisedChild {
         }
     }
 
-    /// Terminates the whole tree where supervised (job object), falling back to the
-    /// leader alone if the tree signal itself fails. On the plain path this is the
-    /// leader only: descendants share vh's process group and cannot be signalled
-    /// without endangering vh and sibling tasks.
+    /// Terminates the whole tree where supervised (job object). If the job-wide
+    /// termination fails, the leader alone is killed as a fallback but the original
+    /// job error is preserved and returned, so `finish_termination` can report it
+    /// instead of masking it behind a successful leader-only kill. On the plain
+    /// path this is the leader only: descendants share vh's process group and
+    /// cannot be signalled without endangering vh and sibling tasks.
     fn kill_tree(&mut self) -> std::io::Result<()> {
         match self {
             #[cfg(not(windows))]
             Self::Plain(child) => child.kill(),
             #[cfg(windows)]
-            Self::Job(child) => child
-                .start_kill()
-                .or_else(|_| child.inner_mut().start_kill()),
+            Self::Job(child) => match child.start_kill() {
+                Ok(()) => Ok(()),
+                Err(job_err) => {
+                    let _ = child.inner_mut().start_kill();
+                    Err(job_err)
+                }
+            },
         }
     }
 
@@ -2117,10 +2134,11 @@ fn reap_bounded(
 
 /// Decides the outcome of a tree termination attempt from the signal and reap results.
 ///
-/// A reap that confirms the tree is gone counts as success even if the signal raced
-/// with natural exit and errored. Anything else is a VH610 diagnostic carrying the
-/// underlying errors, so failed cleanup is discoverable instead of being silently
-/// discarded and followed by unbounded waits.
+/// A reap that confirms the supervised tree is gone (the leader alone on the plain
+/// path) counts as success even if the signal raced with natural exit and errored;
+/// the original signal error is still reported when the reap fails. Anything else
+/// is a VH610 diagnostic carrying the underlying errors, so failed cleanup is
+/// discoverable instead of being silently discarded and followed by unbounded waits.
 fn finish_termination(
     kill: std::io::Result<()>,
     reap: std::io::Result<std::process::ExitStatus>,
@@ -2154,17 +2172,63 @@ fn terminate_tree(child: &mut SupervisedChild, label: &str) -> Result<(), Diagno
     finish_termination(kill, reap, label, TERMINATE_GRACE)
 }
 
+/// Awaits one reader thread, optionally within `grace`.
+///
+/// With `Some(grace)` (the supervised Windows path), a reader that has not finished
+/// within the grace period yields a VH610 diagnostic instead of an unbounded join;
+/// dropping its handle detaches the thread. Detachment is ownership-safe: reader
+/// threads own clones of every captured value (the `Arc<Mutex<CommandEffects>>`
+/// capture, the redactor, and the optional output sink), so a late-finishing
+/// detached reader writes only into Arc-owned state that no caller snapshots after
+/// the error, and may still forward late lines to the sink. With `None` (the plain
+/// non-Windows legacy path) the join is unbounded, exactly as before.
+///
+/// # Errors
+/// Returns a VH610 diagnostic when a bounded reader does not finish within `grace`.
+fn await_reader(
+    handle: std::thread::JoinHandle<()>,
+    grace: Option<Duration>,
+    label: &str,
+    stream: &str,
+) -> Result<(), Diagnostic> {
+    let Some(grace) = grace else {
+        let _ = handle.join();
+        return Ok(());
+    };
+    let started = Instant::now();
+    loop {
+        if handle.is_finished() {
+            let _ = handle.join();
+            return Ok(());
+        }
+        if started.elapsed() >= grace {
+            return Err(Diagnostic::new(
+                DiagnosticCategory::Runtime,
+                "VH610",
+                format!(
+                    "{stream} reader for {label} did not finish within {grace:?} \
+                     after process termination; reader thread detached"
+                ),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10).min(grace.saturating_sub(started.elapsed())));
+    }
+}
+
 /// Spawns `cmd` with piped stdout/stderr and polls it for leader exit, stream EOF,
 /// cancellation, and deadline.
 ///
 /// Supervision runs through both leader exit and stream EOF: the leader's exit code
 /// is retained once observed, and deadline/cancellation stay armed while a descendant
 /// still holds the pipes open. If either fires before EOF, the tree is terminated
-/// and reaped (bounded; diagnostic on failure) before the readers are joined, so
-/// joined readers see EOF instead of blocking on a surviving grandchild. On the
-/// plain (non-Windows) path only the leader can be killed, so a pipe-holding
-/// grandchild there still blocks the join, exactly as before tree supervision
-/// existed; Windows job termination closes that hole.
+/// and reaped (bounded; diagnostic on failure) before the readers are awaited.
+/// Job emptiness normally lets readers see EOF, but does not guarantee it (a reader
+/// can stall in an output callback, or an outside-job process can inherit a pipe),
+/// so on Windows the reader await is itself bounded and reports a diagnostic --
+/// detaching the reader thread -- rather than joining unboundedly. On the plain
+/// (non-Windows) path only the leader can be killed and the join remains unbounded,
+/// exactly as before tree supervision existed; that Unix pipe-holding-descendant
+/// hang is a known separate issue, intentionally unchanged here.
 fn spawn_and_wait(
     cmd: neotales_exec::Command,
     timeout_secs: Option<u64>,
@@ -2233,11 +2297,17 @@ fn spawn_and_wait(
         std::thread::sleep(Duration::from_millis(20));
     };
 
+    // Windows: bounded reader await (see await_reader). Other platforms: legacy
+    // unbounded join, unchanged.
+    #[cfg(windows)]
+    let reader_grace = Some(READER_GRACE);
+    #[cfg(not(windows))]
+    let reader_grace: Option<Duration> = None;
     if let Some(h) = stdout_handle {
-        let _ = h.join();
+        await_reader(h, reader_grace, label, "stdout")?;
     }
     if let Some(h) = stderr_handle {
-        let _ = h.join();
+        await_reader(h, reader_grace, label, "stderr")?;
     }
     Ok(wait_status)
 }
@@ -2908,23 +2978,36 @@ jobs:
         }
     }
 
+    /// Reports whether `pid` is alive via a PowerShell probe with distinct exit
+    /// codes: 0 = alive, 3 = dead. A probe that cannot launch or exits any other
+    /// way is a panic, never silently treated as dead.
+    #[cfg(windows)]
+    fn pid_alive(pid: u32) -> bool {
+        let status = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &format!(
+                    "if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) \
+                     {{ exit 0 }} else {{ exit 3 }}"
+                ),
+            ])
+            .status()
+            .expect("pid probe failed to launch");
+        match status.code() {
+            Some(0) => true,
+            Some(3) => false,
+            other => panic!("pid probe inconclusive for {pid}: exit {other:?}"),
+        }
+    }
+
     /// Asserts the recorded grandchild pid is gone, polling briefly for exit.
     #[cfg(windows)]
     fn assert_pid_dead(pid: u32) {
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
-            let alive = std::process::Command::new("powershell")
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    &format!(
-                        "if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) \
-                         {{ exit 0 }} else {{ exit 1 }}"
-                    ),
-                ])
-                .status()
-                .is_ok_and(|status| status.success());
+            let alive = pid_alive(pid);
             if !alive {
                 break;
             }
@@ -3077,6 +3160,41 @@ jobs:
         let status = completed_exit_status();
         let got = reap_bounded(|| Ok(Some(status)), Duration::from_millis(60)).unwrap();
         assert!(got.success());
+    }
+
+    /// Injected blocked reader: a bounded await returns a VH610 diagnostic within
+    /// the grace instead of joining unboundedly (simulates a reader stalled in an
+    /// output callback or on a pipe held outside the supervised tree). The sender
+    /// is held by the test so the reader stays blocked until after the await.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn await_reader_times_out_on_blocked_reader() {
+        let (tx, rx) = mpsc::channel::<()>();
+        let handle = std::thread::spawn(move || {
+            let _ = rx.recv();
+        });
+        let started = Instant::now();
+        let err =
+            await_reader(handle, Some(Duration::from_millis(60)), "mytask", "stdout").unwrap_err();
+        assert_eq!(err.code, "VH610");
+        assert!(err.message.contains("stdout"), "{err:?}");
+        assert!(err.message.contains("mytask"), "{err:?}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        drop(tx); // release the detached reader so it can finish and exit
+    }
+
+    /// Finished readers await cleanly bounded or legacy-unbounded.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn await_reader_joins_finished_reader() {
+        await_reader(
+            std::thread::spawn(|| {}),
+            Some(Duration::from_millis(60)),
+            "mytask",
+            "stderr",
+        )
+        .unwrap();
+        await_reader(std::thread::spawn(|| {}), None, "mytask", "stderr").unwrap();
     }
 
     /// Regression (Windows): a timeout terminates descendants holding the pipes, not

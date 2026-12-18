@@ -2036,10 +2036,72 @@ job("release", {
     );
 }
 
-/// Regression (public task path, Windows): the leader `cmd` exits immediately
-/// while its background `ping` descendant keeps the captured stderr pipe open.
-/// The 1s task deadline must stay armed through stream EOF and terminate the
-/// descendant, so `vh` returns in ~1s instead of blocking until `ping` exits.
+/// Runs `vh` like `run_vh` but behind a bounded watchdog: if `vh` has not exited
+/// within 15s it is killed and the test panics, so a hang regression fails fast
+/// instead of hanging the suite.
+#[cfg(windows)]
+fn run_vh_watchdog(dir: &Path, args: &[&str]) -> Output {
+    let xdg = dir.join(".xdg");
+    let config_dir = xdg.join("config");
+    let data_dir = xdg.join("data");
+    let cache_dir = xdg.join("cache");
+    let state_dir = xdg.join("state");
+    for p in [&config_dir, &data_dir, &cache_dir, &state_dir] {
+        std::fs::create_dir_all(p).unwrap();
+    }
+    let mut cmd = Command::new(vh_bin());
+    cmd.current_dir(dir)
+        .args(args)
+        .env("VAELHEARTH_CONFIG_HOME", &config_dir)
+        .env("VAELHEARTH_DATA_HOME", &data_dir)
+        .env("VAELHEARTH_CACHE_HOME", &cache_dir)
+        .env("VAELHEARTH_STATE_HOME", &state_dir)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    let deadline = Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("watchdog: vh did not exit within 15s");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    child.wait_with_output().unwrap()
+}
+
+/// Reports whether `pid` is alive via a PowerShell probe with distinct exit
+/// codes: 0 = alive, 3 = dead. A probe that cannot launch or exits any other
+/// way panics, never silently treated as dead.
+#[cfg(windows)]
+fn pid_alive(pid: u32) -> bool {
+    let status = Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &format!(
+                "if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) \
+                 {{ exit 0 }} else {{ exit 3 }}"
+            ),
+        ])
+        .status()
+        .expect("pid probe failed to launch");
+    match status.code() {
+        Some(0) => true,
+        Some(3) => false,
+        other => panic!("pid probe inconclusive for {pid}: exit {other:?}"),
+    }
+}
+
+/// Regression (public task path, Windows): the leader exits immediately while its
+/// `ping` descendant keeps the captured stderr pipe open. The task deadline must
+/// stay armed through stream EOF and terminate the descendant. This asserts the
+/// timeout-specific JSON outcome (not just any failure), the grandchild pid
+/// readiness handshake, and descendant liveness, behind a bounded watchdog.
 #[cfg(windows)]
 #[test]
 fn e2e_timeout_leader_exit_descendant_terminated() {
@@ -2051,19 +2113,50 @@ fn e2e_timeout_leader_exit_descendant_terminated() {
 format_version: 1
 tasks:
   quick_leader:
-    timeout: 1
-    use: cmd
-    run: "start /b ping -n 11 127.0.0.1 > nul & exit /b 0"
+    timeout: 3
+    use: powershell
+    run: "$p = Start-Process -FilePath ping -ArgumentList '-n','31','127.0.0.1' -PassThru; Set-Content -Path 'grandchild.pid' -Value $p.Id -Encoding ascii"
 "#,
     )
     .unwrap();
 
     let started = Instant::now();
-    let timed = run_vh(root, &["run", "quick_leader"], &[]);
-    assert!(!timed.status.success(), "quick_leader must time out");
+    let timed = run_vh_watchdog(root, &["--format", "json", "run", "quick_leader"]);
+    let elapsed = started.elapsed();
+    assert!(!timed.status.success(), "quick_leader must fail");
+    let stdout = String::from_utf8_lossy(&timed.stdout);
     assert!(
-        started.elapsed().as_secs() < 6,
-        "leader-exit drain took too long: {:?}",
-        started.elapsed()
+        stdout.contains("\"outcome\": \"timed_out\""),
+        "expected timeout outcome, got: {stdout}"
     );
+    assert!(
+        stdout.contains("\"exit_code\": 124"),
+        "expected timeout exit code 124, got: {stdout}"
+    );
+    assert!(
+        elapsed >= std::time::Duration::from_secs(2),
+        "timeout fired suspiciously early (startup failure?): {elapsed:?}"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "leader-exit drain took too long: {elapsed:?}"
+    );
+
+    // Readiness handshake: the descendant pid was recorded before the deadline.
+    let pid_text = std::fs::read_to_string(root.join("grandchild.pid"))
+        .expect("grandchild pid file (readiness handshake)");
+    let pid: u32 = pid_text.trim().parse().expect("grandchild pid");
+
+    // Descendant liveness: the ping must be gone, polling briefly for exit.
+    let deadline = Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        if !pid_alive(pid) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "grandchild {pid} still alive after timeout termination"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }
