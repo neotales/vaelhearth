@@ -3721,6 +3721,13 @@ jobs:
             let _ = writeln!(file, "{}", std::process::id());
             let _ = file.sync_all();
         }
+        /// Creates the witness file and locks it exclusively; the returned
+        /// handle is held until this process dies, releasing the lock.
+        fn lock_witness(path: &Path) -> std::fs::File {
+            let file = std::fs::File::create(path).expect("create witness file");
+            file.try_lock().expect("descendant witness lock");
+            file
+        }
         fn wait_pid_handshake(path: &Path) -> bool {
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
@@ -3736,10 +3743,11 @@ jobs:
             }
         }
         match args.first().map(String::as_str) {
-            Some("descendant") if args.len() == 3 => {
-                let Ok(seconds) = args[2].parse::<u64>() else {
+            Some("descendant") if args.len() == 4 => {
+                let Ok(seconds) = args[3].parse::<u64>() else {
                     return 2;
                 };
+                let _witness = lock_witness(Path::new(&args[2]));
                 write_pid_file(Path::new(&args[1]));
                 let mut stdout = std::io::stdout().lock();
                 let _ = writeln!(stdout, "descendant-ready {}", std::process::id());
@@ -3755,6 +3763,8 @@ jobs:
                     return 2;
                 };
                 let pid_file = Path::new(&args[1]);
+                let witness_file = pid_file.with_extension("witness");
+                let witness_arg = witness_file.to_str().expect("witness path utf8");
                 let exe = std::env::current_exe().expect("current exe");
                 let mut descendant = std::process::Command::new(exe)
                     .args([
@@ -3765,6 +3775,7 @@ jobs:
                         "--",
                         "descendant",
                         args[1].as_str(),
+                        witness_arg,
                         args[3].as_str(),
                     ])
                     .stdin(std::process::Stdio::null())
@@ -3784,10 +3795,11 @@ jobs:
                     _ => 2,
                 }
             }
-            Some("emit-block") if args.len() == 3 => {
-                let Ok(seconds) = args[2].parse::<u64>() else {
+            Some("emit-block") if args.len() == 4 => {
+                let Ok(seconds) = args[3].parse::<u64>() else {
                     return 2;
                 };
+                let _witness = lock_witness(Path::new(&args[2]));
                 let mut stdout = std::io::stdout().lock();
                 let _ = writeln!(stdout, "::add-mask::early-secret");
                 let _ = writeln!(stdout, "early-secret");
@@ -3848,56 +3860,48 @@ jobs:
         }
     }
 
-    /// Reports whether `pid` is alive via a PowerShell probe with distinct exit
-    /// codes: 0 = alive, 3 = dead. A probe that cannot launch or exits any other
-    /// way is a panic, never silently treated as dead.
+    /// Derives the witness path for a pid handshake file (`grandchild.pid` ->
+    /// `grandchild.witness`). The descendant locks this file exclusively before
+    /// writing its pid and holds it until process death (the OS releases the
+    /// lock on exit; no explicit unlock), so lock acquisition by the test is
+    /// exact-descendant death proof tied to the held file — immune to pid
+    /// reuse and to slow probe-process startup.
+    #[cfg(any(unix, windows))]
+    fn witness_path(pid_path: &Path) -> PathBuf {
+        pid_path.with_extension("witness")
+    }
+
+    /// Reports whether the descendant still holds the witness lock. A missing
+    /// witness file or any probe I/O error panics — never treated as dead.
     #[cfg(windows)]
-    fn pid_alive(pid: u32) -> bool {
-        let mut probe = std::process::Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                &format!(
-                    "if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) \
-                     {{ exit 0 }} else {{ exit 3 }}"
-                ),
-            ])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("pid probe failed to launch");
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let status = loop {
-            if let Some(status) = probe.try_wait().expect("pid probe poll") {
-                break status;
+    fn witness_alive(witness: &Path) -> bool {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(witness)
+            .expect("open witness file");
+        match file.try_lock() {
+            Ok(()) => false,
+            Err(std::fs::TryLockError::WouldBlock) => true,
+            Err(std::fs::TryLockError::Error(err)) => {
+                panic!("witness probe failed for {}: {err}", witness.display())
             }
-            if Instant::now() >= deadline {
-                let _ = probe.kill();
-                panic!("pid probe timed out for {pid}");
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        match status.code() {
-            Some(0) => true,
-            Some(3) => false,
-            other => panic!("pid probe inconclusive for {pid}: exit {other:?}"),
         }
     }
 
-    /// Asserts the recorded grandchild pid is gone, polling briefly for exit.
+    /// Asserts the witness lock is free (the descendant has exited), polling
+    /// briefly for the OS to release it.
     #[cfg(windows)]
-    fn assert_pid_dead(pid: u32) {
+    fn assert_witness_dead(witness: &Path) {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            let alive = pid_alive(pid);
-            if !alive {
+            if !witness_alive(witness) {
                 break;
             }
             assert!(
                 Instant::now() < deadline,
-                "grandchild {pid} still alive after tree termination"
+                "descendant still holds witness lock at {} after termination",
+                witness.display()
             );
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -4706,8 +4710,8 @@ jobs:
             elapsed < Duration::from_secs(10),
             "timeout took too long: {elapsed:?}"
         );
-        let pid = read_pid(&pid_path, Duration::from_secs(1)).expect("grandchild pid");
-        assert_pid_dead(pid);
+        let _pid = read_pid(&pid_path, Duration::from_secs(1)).expect("grandchild pid");
+        assert_witness_dead(&witness_path(&pid_path));
     }
 
     /// Regression (Windows): cancellation takes the same tree-termination path,
@@ -4724,8 +4728,8 @@ jobs:
             elapsed < Duration::from_secs(10),
             "cancellation took too long: {elapsed:?}"
         );
-        let pid = read_pid(&pid_path, Duration::from_secs(1)).expect("grandchild pid");
-        assert_pid_dead(pid);
+        let _pid = read_pid(&pid_path, Duration::from_secs(1)).expect("grandchild pid");
+        assert_witness_dead(&witness_path(&pid_path));
     }
 
     /// Regression (Windows): the leader exits immediately while the grandchild
@@ -4747,8 +4751,8 @@ jobs:
             elapsed < Duration::from_secs(10),
             "leader-exit drain took too long: {elapsed:?}"
         );
-        let pid = read_pid(&pid_path, Duration::from_secs(1)).expect("grandchild pid");
-        assert_pid_dead(pid);
+        let _pid = read_pid(&pid_path, Duration::from_secs(1)).expect("grandchild pid");
+        assert_witness_dead(&witness_path(&pid_path));
     }
 
     /// Shared blocking-sink supervisor case: the child emits an accepted mask,
@@ -4793,6 +4797,7 @@ jobs:
                     "--",
                     "emit-block",
                     pid_path.as_os_str().to_str().expect("pid path utf8"),
+                    witness_path(&pid_path).to_str().expect("witness path utf8"),
                     "30",
                 ])
                 .current_dir(dir.path()),
@@ -4830,6 +4835,11 @@ jobs:
             flushes_at_entered >= 1,
             "pass-through lines must flush before the sentinel blocks (got {flushes_at_entered})"
         );
+        // Positive live control: the blocked child still holds its witness lock.
+        assert!(
+            witness_alive(&witness_path(&pid_path)),
+            "descendant must hold the witness lock while blocked"
+        );
         // Cancellation (when triggered) may only fire now: both the sentinel
         // entry and the pid handshake are required by the canceller thread.
         sentinel_entered.store(true, Ordering::Release);
@@ -4850,8 +4860,8 @@ jobs:
         assert!(err.contains("did not finish"), "{err}");
         assert!(err.contains("in-flight"), "{err}");
 
-        let pid = read_pid(&pid_path, Duration::from_secs(1)).expect("descendant pid");
-        assert_pid_dead(pid);
+        let _pid = read_pid(&pid_path, Duration::from_secs(1)).expect("descendant pid");
+        assert_witness_dead(&witness_path(&pid_path));
         assert!(
             !redactor
                 .redact_text("x early-secret y")
@@ -4950,6 +4960,7 @@ jobs:
                     "--",
                     "emit-block",
                     pid_path.as_os_str().to_str().expect("pid path utf8"),
+                    witness_path(&pid_path).to_str().expect("witness path utf8"),
                     "1",
                 ])
                 .current_dir(dir.path()),
@@ -4983,8 +4994,9 @@ jobs:
         assert!(delivered.contains("accepted-line"), "{delivered}");
         assert!(!delivered.contains("early-secret"), "{delivered}");
         let pid = read_pid(&pid_path, Duration::from_secs(1)).expect("descendant pid");
+        let _ = pid; // used by the Unix probe below; Windows proves via witness
         #[cfg(windows)]
-        assert_pid_dead(pid);
+        assert_witness_dead(&witness_path(&pid_path));
         #[cfg(unix)]
         {
             // Portable liveness probe (Linux + macOS): kill -0 via /bin/kill.
