@@ -176,17 +176,29 @@ jobs:
           cargo test --locked -p vhearth --test e2e_tasks_runners --target ${{ matrix.target }} -- e2e_timeout_leader_exit_descendant_terminated --exact --nocapture --test-threads=1
 
       # The runtime watchdog unit tests spawn the deterministic descendant
-      # fixture binary from target/<target>/debug/ (next to the test exe's
-      # deps/ dir) and assert it exists. `cargo test --lib` alone does not
-      # guarantee package bins are built, so build the fixture explicitly
-      # and verify it on disk before running the targeted tests.
+      # fixture binary located relative to the test exe (its parent's
+      # parent) and assert it exists there. `cargo test --lib` alone does
+      # not guarantee package bins are built, and cargo/rust-cache lay the
+      # lib test exe out under build/vaelhearth-runtime/<hash>/... (not
+      # deps/), so: build the fixture explicitly, compile the test exe,
+      # then stage a copy of the fixture beside (and one level above)
+      # every built vaelhearth_runtime test exe before running them.
       - name: Build descendant fixture binary (required by watchdog unit tests)
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           cargo build --locked -p vaelhearth-runtime --bin vh-test-descendant --target ${{ matrix.target }}
           $fixture = "target\${{ matrix.target }}\debug\vh-test-descendant.exe"
           if (-not (Test-Path $fixture)) { throw "descendant fixture not built: $fixture" }
           Write-Host "fixture built: $fixture"
+          cargo test --locked -p vaelhearth-runtime --lib --target ${{ matrix.target }} --no-run
+          $testExes = Get-ChildItem -Path "target\${{ matrix.target }}\debug" -Recurse -Filter "vaelhearth_runtime-*.exe" -File
+          if (-not $testExes) { throw "lib test exe not found under target\${{ matrix.target }}\debug" }
+          foreach ($exe in $testExes) {
+            Copy-Item $fixture $exe.DirectoryName -Force
+            Copy-Item $fixture $exe.Directory.Parent.FullName -Force
+            Write-Host "fixture staged beside test exe: $($exe.FullName)"
+          }
 
       - name: Run runtime watchdog unit tests (targeted)
         id: watchdog_unit
