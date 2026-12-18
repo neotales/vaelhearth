@@ -2035,3 +2035,535 @@ job("release", {
         "stable|false|stable|false"
     );
 }
+
+/// Outer watchdog job retained by the test through its liveness assertions.
+/// Dropping it (normal end, assertion failure, or panic unwind) terminates the
+/// job, so `vh` and any descendant it failed to clean up cannot outlive the
+/// test; process-wrap's std job has no kill-on-close flag, hence the explicit
+/// Drop-termination guard. The job-empty `try_wait` semantics also mean the
+/// watchdog only reports completion once descendants are gone too.
+#[cfg(windows)]
+struct OuterJobGuard(Box<dyn process_wrap::std::ChildWrapper>);
+
+#[cfg(windows)]
+impl Drop for OuterJobGuard {
+    fn drop(&mut self) {
+        let _ = process_wrap::std::ChildWrapper::start_kill(&mut *self.0);
+        // Bounded reap: never block indefinitely in a destructor (the watchdog
+        // panic path unwinds through here).
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match process_wrap::std::ChildWrapper::try_wait(&mut *self.0) {
+                Ok(Some(_)) | Err(_) => break,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+        }
+    }
+}
+
+/// Runs `vh` like `run_vh` but with file-backed output (no pipe-EOF dependency
+/// after leader exit) inside an outer job, behind a bounded watchdog: if the
+/// job has not emptied within 15s the test panics and the guard's drop
+/// terminates the job during unwind.
+#[cfg(windows)]
+fn run_vh_watchdog(dir: &Path, args: &[&str]) -> (Output, OuterJobGuard) {
+    use process_wrap::std::{CommandWrap, JobObject};
+
+    let xdg = dir.join(".xdg");
+    let config_dir = xdg.join("config");
+    let data_dir = xdg.join("data");
+    let cache_dir = xdg.join("cache");
+    let state_dir = xdg.join("state");
+    for p in [&config_dir, &data_dir, &cache_dir, &state_dir] {
+        std::fs::create_dir_all(p).unwrap();
+    }
+    let stdout_path = dir.join("vh-watchdog-stdout.log");
+    let stderr_path = dir.join("vh-watchdog-stderr.log");
+    let stdout_file = std::fs::File::create(&stdout_path).unwrap();
+    let stderr_file = std::fs::File::create(&stderr_path).unwrap();
+    let mut cmd = Command::new(vh_bin());
+    cmd.current_dir(dir)
+        .args(args)
+        .env("VAELHEARTH_CONFIG_HOME", &config_dir)
+        .env("VAELHEARTH_DATA_HOME", &data_dir)
+        .env("VAELHEARTH_CACHE_HOME", &cache_dir)
+        .env("VAELHEARTH_STATE_HOME", &state_dir)
+        .stdout(std::process::Stdio::from(stdout_file))
+        .stderr(std::process::Stdio::from(stderr_file));
+    let mut wrapped = CommandWrap::from(cmd);
+    wrapped.wrap(JobObject);
+    let spawned = wrapped.spawn().expect("spawn vh under watchdog job");
+    let mut guard = OuterJobGuard(spawned);
+    let deadline = Instant::now() + std::time::Duration::from_secs(15);
+    let status = loop {
+        if let Some(status) = guard.0.try_wait().expect("watchdog poll") {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "watchdog: vh job did not empty within 15s"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    };
+    let output = Output {
+        status,
+        stdout: std::fs::read(&stdout_path).unwrap(),
+        stderr: std::fs::read(&stderr_path).unwrap(),
+    };
+    (output, guard)
+}
+
+/// Reports whether `pid` is alive via a PowerShell probe with distinct exit
+/// codes: 0 = alive, 3 = dead. A probe that cannot launch or exits any other
+/// way panics, never silently treated as dead.
+#[cfg(windows)]
+fn pid_alive(pid: u32) -> bool {
+    let mut probe = Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &format!(
+                "if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) \
+                 {{ exit 0 }} else {{ exit 3 }}"
+            ),
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("pid probe failed to launch");
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = probe.try_wait().expect("pid probe poll") {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = probe.kill();
+            panic!("pid probe timed out for {pid}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    match status.code() {
+        Some(0) => true,
+        Some(3) => false,
+        other => panic!("pid probe inconclusive for {pid}: exit {other:?}"),
+    }
+}
+
+/// Deterministic descendant fixture entry, run by re-invoking this test binary
+/// (`current_exe --exact descendant_helper_entry --ignored --nocapture --
+/// <role args>`): no shipped fixture binary exists. The entry exits the process
+/// directly so libtest prints no epilogue; stdout is redirected to `nul` by the
+/// invoking `cmd` script, so libtest banners cannot pollute `vh` JSON output,
+/// while stderr stays inherited and holds the supervised pipe open.
+#[cfg(windows)]
+#[test]
+#[ignore = "descendant fixture helper: spawn via current_exe with --exact descendant_helper_entry --ignored --nocapture -- <role args>"]
+fn descendant_helper_entry() {
+    let argv: Vec<String> = std::env::args().collect();
+    let Some(sep) = argv.iter().position(|arg| arg == "--") else {
+        return;
+    };
+    let custom = &argv[sep + 1..];
+    if custom.is_empty() {
+        return;
+    }
+    std::process::exit(descendant_helper_main(custom));
+}
+
+#[cfg(windows)]
+#[allow(clippy::zombie_processes)] // leader-exits-first intentionally leaves the descendant running
+fn descendant_helper_main(args: &[String]) -> i32 {
+    use std::io::Write as _;
+
+    fn write_pid_file(path: &Path) {
+        let mut file = std::fs::File::create(path).expect("create pid file");
+        let _ = writeln!(file, "{}", std::process::id());
+        let _ = file.sync_all();
+    }
+    fn wait_pid_handshake(path: &Path) -> bool {
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Ok(text) = std::fs::read_to_string(path)
+                && text.trim().parse::<u32>().is_ok()
+            {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    match args.first().map(String::as_str) {
+        Some("descendant") if args.len() == 3 => {
+            let Ok(seconds) = args[2].parse::<u64>() else {
+                return 2;
+            };
+            write_pid_file(Path::new(&args[1]));
+            let mut stdout = std::io::stdout().lock();
+            let _ = writeln!(stdout, "descendant-ready {}", std::process::id());
+            let _ = stdout.flush();
+            let mut stderr = std::io::stderr().lock();
+            let _ = writeln!(stderr, "descendant-ready-stderr {}", std::process::id());
+            let _ = stderr.flush();
+            std::thread::sleep(std::time::Duration::from_secs(seconds));
+            0
+        }
+        Some("parent") if args.len() == 4 => {
+            let Ok(_seconds) = args[3].parse::<u64>() else {
+                return 2;
+            };
+            let pid_file = Path::new(&args[1]);
+            let exe = std::env::current_exe().expect("current exe");
+            let mut descendant = Command::new(exe)
+                .args([
+                    "--exact",
+                    "descendant_helper_entry",
+                    "--ignored",
+                    "--nocapture",
+                    "--",
+                    "descendant",
+                    args[1].as_str(),
+                    args[3].as_str(),
+                ])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::inherit())
+                .stderr(std::process::Stdio::inherit())
+                .spawn()
+                .expect("spawn descendant helper");
+            if !wait_pid_handshake(pid_file) {
+                let _ = descendant.kill();
+                return 2;
+            }
+            match args[2].as_str() {
+                "wait-ready" => descendant
+                    .wait()
+                    .map_or(1, |status| status.code().unwrap_or(1)),
+                "leader-exits-first" => 0,
+                _ => 2,
+            }
+        }
+        Some("emit-block") if args.len() == 3 => {
+            let Ok(seconds) = args[2].parse::<u64>() else {
+                return 2;
+            };
+            let mut stdout = std::io::stdout().lock();
+            let _ = writeln!(stdout, "::add-mask::early-secret");
+            let _ = writeln!(stdout, "early-secret");
+            let _ = writeln!(stdout, "accepted-line");
+            let _ = writeln!(stdout, "::add-mask::queued-secret");
+            let _ = stdout.flush();
+            drop(stdout);
+            // Pid handshake only after the lines are flushed: observers
+            // polling the pid file know the bytes are already in the pipe.
+            write_pid_file(Path::new(&args[1]));
+            std::thread::sleep(std::time::Duration::from_secs(seconds));
+            0
+        }
+        _ => 2,
+    }
+}
+
+/// Regression (public task path, Windows): the leader exits immediately while its
+/// native-fixture descendant keeps the captured pipes open. The task deadline must
+/// stay armed through stream EOF and terminate the descendant. This asserts the
+/// timeout-specific JSON outcome (not just any failure), the grandchild pid
+/// readiness handshake, and descendant liveness, behind a bounded watchdog.
+#[cfg(windows)]
+#[test]
+fn e2e_timeout_leader_exit_descendant_terminated() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    // Native fixture: re-invoke this test binary's ignored helper entry. The
+    // helper's `parent` spawns the descendant with inherited stdout/stderr,
+    // waits for the descendant's own pid handshake, then exits. Transport is
+    // PowerShell (not cmd): its argument parsing handles the quoted exe path
+    // (spaces-safe) reliably, unlike nested cmd quoting. The helper's stdout
+    // is piped to Out-Null so libtest banners cannot pollute vh's JSON stdout;
+    // stderr stays inherited (vh's pipe) and holds the supervised stream open.
+    let exe = std::env::current_exe().expect("current e2e test exe");
+    let exe_arg = exe.to_string_lossy().replace('\\', "/");
+    std::fs::write(
+        root.join("vaelenv.yaml"),
+        format!(
+            r#"
+format_version: 1
+tasks:
+  quick_leader:
+    timeout: 3
+    use: powershell
+    run: "Write-Output \"::add-mask::queued-secret\"; Write-Output \"queued-secret\"; Write-Output \"::set-output name=early::yes\"; Add-Content -Path $env:VH_OUTPUT -Value \"FILE_OUT=fromfile\"; Write-Output \"pre-cutoff-marker\"; & \"{exe_arg}\" --exact descendant_helper_entry --ignored --nocapture -- parent grandchild.pid leader-exits-first 30 | Out-Null"
+  after:
+    needs: [quick_leader]
+    if: "always() && outputs.quick_leader.early == 'yes'"
+    use: powershell
+    run: "Set-Content -Path after-ran.txt -Value \"ran\""
+"#
+        ),
+    )
+    .unwrap();
+
+    let started = Instant::now();
+    // Retained through the liveness assertions below; dropping it at the end of
+    // this test terminates the outer job (already empty on the success path).
+    let (timed, _job_guard) = run_vh_watchdog(root, &["--format", "json", "run", "after"]);
+    let elapsed = started.elapsed();
+    assert!(!timed.status.success(), "quick_leader must fail");
+    let stdout = String::from_utf8_lossy(&timed.stdout);
+    assert!(
+        stdout.contains("\"outcome\": \"timed_out\""),
+        "expected timeout outcome, got: {stdout}"
+    );
+    assert!(
+        stdout.contains("\"exit_code\": 124"),
+        "expected timeout exit code 124, got: {stdout}"
+    );
+    // Incomplete capture (revoked at the deadline): the queued mask registered
+    // before revocation still scrubs the later secret line, while stream
+    // effects and command-file effects are suppressed from the report.
+    assert!(
+        !stdout.contains("queued-secret"),
+        "registered mask must scrub the secret line: {stdout}"
+    );
+    assert!(
+        !stdout.contains("early"),
+        "stream effects must be suppressed on incomplete capture: {stdout}"
+    );
+    assert!(
+        !stdout.contains("fromfile"),
+        "command-file effects must be suppressed on incomplete capture: {stdout}"
+    );
+    // Positive controls: the scrubbed secret line was actually delivered before
+    // revocation, and the descendant actually started (its stderr handshake
+    // line is in the watchdog stderr file, not the JSON stdout).
+    assert!(
+        stdout.contains("[REDACTED]"),
+        "pre-revocation scrubbed output must appear: {stdout}"
+    );
+    let stderr = String::from_utf8_lossy(&timed.stderr);
+    assert!(
+        stderr.contains("descendant-ready-stderr"),
+        "descendant must have started before cutoff: {stderr}"
+    );
+    // Ordered in-action proof: the marker is emitted on the same stdout stream
+    // AFTER the set-output line and the command-file write, so its delivery
+    // proves both were already interpreted/written before cutoff.
+    assert!(
+        stdout.contains("pre-cutoff-marker"),
+        "pre-cutoff marker must be delivered: {stdout}"
+    );
+    // Follow-up consumer: with suppressed outputs the dependent task is skipped.
+    assert!(
+        stdout.contains("\"outcome\": \"skipped\""),
+        "after must be skipped with suppressed outputs: {stdout}"
+    );
+    assert!(
+        !root.join("after-ran.txt").exists(),
+        "after must not run on suppressed outputs"
+    );
+    assert!(
+        elapsed >= std::time::Duration::from_secs(2),
+        "timeout fired suspiciously early (startup failure?): {elapsed:?}"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "leader-exit drain took too long: {elapsed:?}"
+    );
+
+    // Readiness handshake: the descendant pid was recorded before the deadline.
+    let pid_text = std::fs::read_to_string(root.join("grandchild.pid"))
+        .expect("grandchild pid file (readiness handshake)");
+    let pid: u32 = pid_text.trim().parse().expect("grandchild pid");
+
+    // Descendant liveness: the fixture descendant must be gone, polling briefly.
+    let deadline = Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if !pid_alive(pid) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "grandchild {pid} still alive after timeout termination"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// Regression (public job path, Windows): fail-fast matrix cancellation. The
+/// `fail` cell fails after ~2s; the `slow` cell (native fixture descendant
+/// holding the pipes, early set-output + command-file effects) must be
+/// cancelled promptly, its descendant terminated, and its incomplete-capture
+/// effects suppressed. Behind the same bounded watchdog/job guard as above.
+#[cfg(windows)]
+#[test]
+fn e2e_cancellation_suppresses_incomplete_capture() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let exe = std::env::current_exe().expect("current e2e test exe");
+    let exe_arg = exe.to_string_lossy().replace('\\', "/");
+    std::fs::write(
+        root.join("vaelenv.yaml"),
+        format!(
+            r#"
+format_version: 1
+jobs:
+  cells:
+    strategy:
+      fail-fast: true
+      max-parallel: 2
+      matrix:
+        v: [fail, slow]
+    steps:
+      - use: powershell
+        run: "if ($env:MATRIX_V -eq 'fail') {{ $deadline = (Get-Date).AddSeconds(10); while ((-not (Test-Path grandchild.pid)) -and ((Get-Date) -lt $deadline)) {{ Start-Sleep -Milliseconds 50 }}; ping -n 2 127.0.0.1 | Out-Null; exit 1 }} else {{ Write-Output \"::set-output name=early::yes\"; Add-Content -Path $env:VH_OUTPUT -Value \"FILE_OUT=fromfile\"; Write-Output \"pre-cutoff-marker\"; & \"{exe_arg}\" --exact descendant_helper_entry --ignored --nocapture -- parent grandchild.pid wait-ready 30 | Out-Null }}"
+"#
+        ),
+    )
+    .unwrap();
+
+    // The watchdog runs on its own thread so this thread can synchronise on
+    // the slow cell's readiness handshake and measure cancellation latency
+    // from readiness, separately from startup and from the liveness probes
+    // below. The fail cell only fails after the pid file appears (plus its
+    // ~1s ping), so cancellation cannot fire before the slow cell is ready.
+    let (result_tx, result_rx) = std::sync::mpsc::channel();
+    let watchdog_root = root.to_path_buf();
+    std::thread::spawn(move || {
+        let _ = result_tx.send(run_vh_watchdog(
+            &watchdog_root,
+            &["--format", "json", "job", "run", "cells"],
+        ));
+    });
+    let pid_path = root.join("grandchild.pid");
+    let readiness_deadline = Instant::now() + std::time::Duration::from_secs(15);
+    let ready_at = loop {
+        if let Ok(text) = std::fs::read_to_string(&pid_path)
+            && text.trim().parse::<u32>().is_ok()
+        {
+            break Instant::now();
+        }
+        assert!(
+            Instant::now() < readiness_deadline,
+            "slow-cell readiness (pid file) was never observed"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    };
+    let (timed, _job_guard) = result_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("cancellation did not complete within 10s of readiness");
+    let cancel_latency = ready_at.elapsed();
+    assert!(!timed.status.success(), "cells must fail");
+    let stdout = String::from_utf8_lossy(&timed.stdout);
+    assert!(
+        stdout.contains("\"outcome\": \"cancelled\""),
+        "expected cancelled outcome for the slow cell, got: {stdout}"
+    );
+    assert!(
+        !stdout.contains("fromfile"),
+        "command-file effects must be suppressed on cancellation: {stdout}"
+    );
+    assert!(
+        !stdout.contains("early"),
+        "stream effects must be suppressed on cancellation: {stdout}"
+    );
+    // Ordered in-action proof: marker on the same stdout stream after the
+    // set-output line and command-file write was delivered before cutoff.
+    assert!(
+        stdout.contains("pre-cutoff-marker"),
+        "pre-cutoff marker must be delivered: {stdout}"
+    );
+    // Positive control: the slow cell's descendant actually started before the
+    // fail-fast cancellation (its stderr handshake line is in the stderr file).
+    let stderr = String::from_utf8_lossy(&timed.stderr);
+    assert!(
+        stderr.contains("descendant-ready-stderr"),
+        "slow descendant must have started before cutoff: {stderr}"
+    );
+    // Cancellation latency is measured from readiness (above), excluding
+    // startup and the PID probes below. The fail cell pings for ~1s after
+    // readiness before failing, so completion cannot be near-instant either.
+    assert!(
+        cancel_latency >= std::time::Duration::from_millis(500),
+        "cancellation fired suspiciously early after readiness: {cancel_latency:?}"
+    );
+    assert!(
+        cancel_latency < std::time::Duration::from_secs(10),
+        "cancellation took too long after readiness: {cancel_latency:?}"
+    );
+
+    let pid_text = std::fs::read_to_string(root.join("grandchild.pid"))
+        .expect("grandchild pid file (readiness handshake)");
+    let pid: u32 = pid_text.trim().parse().expect("grandchild pid");
+    let deadline = Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if !pid_alive(pid) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "grandchild {pid} still alive after cancellation"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// Matched normal-success control for the timeout/cancellation suppression
+/// tests: the same mask/set-output/command-file commands, without revocation,
+/// must ingest demonstrably (scrubbed secret line delivered, early output and
+/// `FILE_OUT` present in the JSON report). The suppression assertions in the
+/// timeout test are only meaningful against this control.
+#[cfg(windows)]
+#[test]
+fn e2e_success_stream_and_file_effects_ingested() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    // Identical PowerShell transport to the matched timeout/cancellation
+    // tests (cmd redirection to a quoted VH_OUTPUT path fails on Windows):
+    // Add-Content proves real command-file ingestion on the success path.
+    std::fs::write(
+        root.join("vaelenv.yaml"),
+        r#"
+format_version: 1
+tasks:
+  quick_success:
+    use: powershell
+    run: "Write-Output \"::add-mask::queued-secret\"; Write-Output \"queued-secret\"; Write-Output \"::set-output name=early::yes\"; Add-Content -Path $env:VH_OUTPUT -Value \"FILE_OUT=fromfile\"; Write-Output \"pre-cutoff-marker\""
+"#,
+    )
+    .unwrap();
+
+    let (out, _job_guard) = run_vh_watchdog(root, &["--format", "json", "run", "quick_success"]);
+    assert_ok(&out, "quick_success");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("\"outcome\": \"succeeded\""),
+        "expected success outcome, got: {stdout}"
+    );
+    assert!(
+        stdout.contains("[REDACTED]"),
+        "scrubbed secret line must be delivered: {stdout}"
+    );
+    assert!(
+        !stdout.contains("queued-secret"),
+        "secret must never appear in plaintext: {stdout}"
+    );
+    assert!(
+        stdout.contains("\"early\": \"yes\""),
+        "stream set-output must ingest on success: {stdout}"
+    );
+    assert!(
+        stdout.contains("\"FILE_OUT\": \"fromfile\""),
+        "command-file output must ingest on success: {stdout}"
+    );
+    assert!(
+        stdout.contains("pre-cutoff-marker"),
+        "ordered marker must be delivered on success: {stdout}"
+    );
+}

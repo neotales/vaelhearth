@@ -39,6 +39,9 @@ toml.workspace = true
 vaelget-core.workspace = true
 vaelget-env.workspace = true
 
+[target.'cfg(windows)'.dev-dependencies]
+process-wrap = { version = "10", default-features = false, features = ["std", "job-object"] }
+
 [dev-dependencies]
 flate2 = "1"
 hex.workspace = true

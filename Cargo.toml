@@ -39,9 +39,15 @@ neotales-age = "0.1"
 neotales-args = "=0.0.0-alpha.1"
 neotales-dotenv = "=0.0.0-alpha.1"
 neotales-env = "=0.0.0-alpha.1"
-neotales-exec = "=0.0.0-alpha.3"
-neotales-exec-script = "=0.0.0-alpha.3"
-neotales-run-script = "=0.0.0-alpha.3"
+# Prototype-only decision (timeout-r4): pinned directly to the exact rs-exec
+# git rev below, NOT the crates.io alpha.3 builds (the rev is a descendant of
+# the alpha.3 tag and still declares version 0.0.0-alpha.3). Do not publish
+# vaelhearth crates depending on these git sources until a released
+# neotales-exec version containing try_into_std_for_spawn replaces them; no
+# version/tag changes are made here. All three packages share the one git core.
+neotales-exec = { git = "https://github.com/neotales/rs-exec.git", rev = "0e2804e3bce353d179dcdeba645eeb3da53e5c4e" }
+neotales-exec-script = { git = "https://github.com/neotales/rs-exec.git", rev = "0e2804e3bce353d179dcdeba645eeb3da53e5c4e" }
+neotales-run-script = { git = "https://github.com/neotales/rs-exec.git", rev = "0e2804e3bce353d179dcdeba645eeb3da53e5c4e" }
 neotales-ospm-archives = { path = "submodules/rs-ospm/archives", features = ["archive", "github", "gitlab", "release"] }
 neotales-ospm-core = { path = "submodules/rs-ospm/core" }
 neotales-ospm-lang-tools = { path = "submodules/rs-ospm/lang-tools", features = ["all"] }

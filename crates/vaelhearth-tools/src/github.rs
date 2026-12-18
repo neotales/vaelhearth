@@ -710,7 +710,9 @@ pub fn install_payload_to_bin(
     let mut installed_names = Vec::with_capacity(effective_bins.len());
     for entry in &effective_bins {
         let owned_dest: String;
+        let mut explicit_dest = false;
         let (src_spec, dest_name): (&str, &str) = if let Some((s, d)) = entry.split_once(':') {
+            explicit_dest = true;
             (s.trim(), d.trim())
         } else {
             owned_dest = Path::new(entry)
@@ -720,7 +722,28 @@ pub fn install_payload_to_bin(
         };
         let selector = build_archive_selector(src_spec, bin_path);
         let mut opts = InstallOptions::new(format, selector, dest_bin_dir, sha256);
-        opts.rename = Some(dest_name.to_owned());
+        // Windows implicit bare-name destinations omit the rename entirely:
+        // for a literal (non-wildcard) spec with an extensionless destination,
+        // the selector regex `(^|/)name(\.exe)?$` already constrains the
+        // selected member basename to `name` or `name.exe`, and rs-ospm
+        // returns that basename unchanged as the destination (its exe-suffix
+        // normalization is identity on Windows), so a bare `greeter` archive
+        // member `greeter.exe` installs callable as `greeter.exe` instead of
+        // extensionless `greeter`. Explicit `src:dest` destinations are always
+        // exact, as are explicit extensions, wildcards, and every non-Windows
+        // destination. Receipts recorded before this change keep their old
+        // (extensionless) binary names and installed files until the tool is
+        // reinstalled (remove + install or a version bump); they are not
+        // silently migrated — reinstall is the supported repair.
+        let implicit_bare_dest = !explicit_dest
+            && !src_spec.contains('*')
+            && !src_spec.contains('?')
+            && Path::new(dest_name).extension().is_none();
+        opts.rename = if cfg!(windows) && implicit_bare_dest {
+            None
+        } else {
+            Some(dest_name.to_owned())
+        };
         let file = File::open(payload_path).map_err(|e| {
             Diagnostic::new(
                 DiagnosticCategory::Tool,
