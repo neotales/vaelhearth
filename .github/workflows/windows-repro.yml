@@ -161,10 +161,13 @@ jobs:
           REPRO_WORK: ${{ github.workspace }}\repro-work
         run: vjs eng/windows-repro.vts
 
-      # New Windows watchdog coverage from pinned f1d278c. Targeted by name
-      # so it cannot be silently filtered to zero: verify the step log shows
-      # the named tests ran (see repro.md). These gate the job via the
-      # final gate step below.
+      # New Windows watchdog coverage from pinned f1d278c + 5d72d7c.
+      # Targeted by name so it cannot be silently filtered to zero: verify
+      # the step log shows the named tests ran (see repro.md). The e2e test
+      # reaches its descendant fixture via CARGO_BIN_EXE_vh-test-descendant
+      # (the vhearth bin built by the --bins step above and by cargo test
+      # itself); the unit tests need the explicit fixture build below.
+      # These gate the job via the final gate step.
       - name: Run new Windows watchdog e2e test (targeted)
         id: watchdog_e2e
         continue-on-error: true
@@ -172,12 +175,25 @@ jobs:
         run: |
           cargo test --locked -p vhearth --test e2e_tasks_runners --target ${{ matrix.target }} -- e2e_timeout_leader_exit_descendant_terminated --exact --nocapture --test-threads=1
 
+      # The runtime watchdog unit tests spawn the deterministic descendant
+      # fixture binary from target/<target>/debug/ (next to the test exe's
+      # deps/ dir) and assert it exists. `cargo test --lib` alone does not
+      # guarantee package bins are built, so build the fixture explicitly
+      # and verify it on disk before running the targeted tests.
+      - name: Build descendant fixture binary (required by watchdog unit tests)
+        shell: pwsh
+        run: |
+          cargo build --locked -p vaelhearth-runtime --bin vh-test-descendant --target ${{ matrix.target }}
+          $fixture = "target\${{ matrix.target }}\debug\vh-test-descendant.exe"
+          if (-not (Test-Path $fixture)) { throw "descendant fixture not built: $fixture" }
+          Write-Host "fixture built: $fixture"
+
       - name: Run runtime watchdog unit tests (targeted)
         id: watchdog_unit
         continue-on-error: true
         shell: pwsh
         run: |
-          cargo test --locked -p vaelhearth-runtime --lib --target ${{ matrix.target }} -- windows_timeout_terminates_grandchild_holding_pipes windows_cancellation_terminates_grandchild_holding_pipes windows_leader_exit_first_deadline_terminates_descendant supervised_child_reports_leader_exit_code termination_failure_returns_diagnostic reap_bounded_times_out_and_succeeds await_reader_times_out_on_blocked_reader await_reader_joins_finished_reader --nocapture --test-threads=1
+          cargo test --locked -p vaelhearth-runtime --lib --target ${{ matrix.target }} -- windows_timeout_terminates_grandchild_holding_pipes windows_cancellation_terminates_grandchild_holding_pipes windows_leader_exit_first_deadline_terminates_descendant supervised_child_reports_leader_exit_code termination_failure_returns_diagnostic reap_bounded_times_out_and_succeeds await_readers_times_out_on_blocked_reader await_readers_joins_finished_readers gate_revocation_blocks_new_admission_during_blocked_write gate_delivery_contention_expires_without_write gated_reader_eof_oversize_and_closed reader_failure_reports_panic_and_closed --nocapture --test-threads=1
 
       - name: Run the five existing failing e2e tests (unchanged)
         id: existing_e2e
