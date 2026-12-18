@@ -2466,14 +2466,17 @@ jobs:
 fn e2e_success_stream_and_file_effects_ingested() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
+    // Identical PowerShell transport to the matched timeout/cancellation
+    // tests (cmd redirection to a quoted VH_OUTPUT path fails on Windows):
+    // Add-Content proves real command-file ingestion on the success path.
     std::fs::write(
         root.join("vaelenv.yaml"),
         r#"
 format_version: 1
 tasks:
   quick_success:
-    use: cmd
-    run: "echo ::add-mask::queued-secret & echo queued-secret & echo ::set-output name=early::yes & echo FILE_OUT=fromfile>>\"%VH_OUTPUT%\""
+    use: powershell
+    run: "Write-Output \"::add-mask::queued-secret\"; Write-Output \"queued-secret\"; Write-Output \"::set-output name=early::yes\"; Add-Content -Path $env:VH_OUTPUT -Value \"FILE_OUT=fromfile\""
 "#,
     )
     .unwrap();
