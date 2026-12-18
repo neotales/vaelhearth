@@ -2255,13 +2255,16 @@ fn descendant_helper_main(args: &[String]) -> i32 {
             let Ok(seconds) = args[2].parse::<u64>() else {
                 return 2;
             };
-            write_pid_file(Path::new(&args[1]));
             let mut stdout = std::io::stdout().lock();
             let _ = writeln!(stdout, "::add-mask::early-secret");
             let _ = writeln!(stdout, "early-secret");
             let _ = writeln!(stdout, "accepted-line");
             let _ = writeln!(stdout, "::add-mask::queued-secret");
             let _ = stdout.flush();
+            drop(stdout);
+            // Pid handshake only after the lines are flushed: observers
+            // polling the pid file know the bytes are already in the pipe.
+            write_pid_file(Path::new(&args[1]));
             std::thread::sleep(Duration::from_secs(seconds));
             0
         }
@@ -2449,4 +2452,51 @@ jobs:
         );
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
+}
+
+/// Matched normal-success control for the timeout/cancellation suppression
+/// tests: the same mask/set-output/command-file commands, without revocation,
+/// must ingest demonstrably (scrubbed secret line delivered, early output and
+/// FILE_OUT present in the JSON report). The suppression assertions in the
+/// timeout test are only meaningful against this control.
+#[cfg(windows)]
+#[test]
+fn e2e_success_stream_and_file_effects_ingested() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(
+        root.join("vaelenv.yaml"),
+        r#"
+format_version: 1
+tasks:
+  quick_success:
+    use: cmd
+    run: "echo ::add-mask::queued-secret & echo queued-secret & echo ::set-output name=early::yes & echo FILE_OUT=fromfile>>\"%VH_OUTPUT%\""
+"#,
+    )
+    .unwrap();
+
+    let out = run_vh(root, &["--format", "json", "run", "quick_success"], &[]);
+    assert_ok(&out, "quick_success");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("\"outcome\": \"succeeded\""),
+        "expected success outcome, got: {stdout}"
+    );
+    assert!(
+        stdout.contains("[REDACTED]"),
+        "scrubbed secret line must be delivered: {stdout}"
+    );
+    assert!(
+        !stdout.contains("queued-secret"),
+        "secret must never appear in plaintext: {stdout}"
+    );
+    assert!(
+        stdout.contains("\"early\": \"yes\""),
+        "stream set-output must ingest on success: {stdout}"
+    );
+    assert!(
+        stdout.contains("\"FILE_OUT\": \"fromfile\""),
+        "command-file output must ingest on success: {stdout}"
+    );
 }

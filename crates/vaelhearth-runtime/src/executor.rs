@@ -3781,13 +3781,16 @@ jobs:
                 let Ok(seconds) = args[2].parse::<u64>() else {
                     return 2;
                 };
-                write_pid_file(Path::new(&args[1]));
                 let mut stdout = std::io::stdout().lock();
                 let _ = writeln!(stdout, "::add-mask::early-secret");
                 let _ = writeln!(stdout, "early-secret");
                 let _ = writeln!(stdout, "accepted-line");
                 let _ = writeln!(stdout, "::add-mask::queued-secret");
                 let _ = stdout.flush();
+                drop(stdout);
+                // Pid handshake only after the lines are flushed: observers
+                // polling the pid file know the bytes are already in the pipe.
+                write_pid_file(Path::new(&args[1]));
                 std::thread::sleep(Duration::from_secs(seconds));
                 0
             }
@@ -3822,7 +3825,7 @@ jobs:
     }
 
     /// Polls until `pid_path` contains a parseable pid (the readiness handshake).
-    #[cfg(windows)]
+    #[cfg(any(unix, windows))]
     fn read_pid(pid_path: &Path, wait: Duration) -> std::io::Result<u32> {
         let deadline = Instant::now() + wait;
         loop {
@@ -4269,15 +4272,21 @@ jobs:
         assert!(got.success());
     }
 
-    /// A sink writer recording every primitive write call and flush. If a release
-    /// receiver is armed, the first write blocks until released (a closed release
-    /// channel releases immediately); `short_first` makes that write return 1.
+    /// A sink writer recording every primitive write call and flush. With
+    /// `block_on_sentinel`, only a write of exactly the scrubbed sentinel
+    /// (`[REDACTED]\n` — e.g. a secret line after mask registration) blocks
+    /// until released and signals `entered` first; every other write (including
+    /// libtest banner lines from a re-invoked test binary) passes through and
+    /// is recorded. Without it, an armed release receiver blocks the first
+    /// write (a closed release channel releases immediately). `short_first`
+    /// makes the first recorded write return 1.
     #[cfg(any(unix, windows))]
     struct TestWriter {
         entered: mpsc::Sender<()>,
         release: Option<mpsc::Receiver<()>>,
         calls: Arc<Mutex<Vec<Vec<u8>>>>,
         flushes: Arc<std::sync::atomic::AtomicUsize>,
+        block_on_sentinel: bool,
         short_first: bool,
         wrote_short: bool,
     }
@@ -4285,8 +4294,13 @@ jobs:
     #[cfg(any(unix, windows))]
     impl Write for TestWriter {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            let _ = self.entered.send(());
-            if let Some(release) = self.release.take() {
+            let blocking = self.block_on_sentinel && buf == b"[REDACTED]\n";
+            if blocking || !self.block_on_sentinel {
+                let _ = self.entered.send(());
+            }
+            if (blocking || (!self.block_on_sentinel && self.release.is_some()))
+                && let Some(release) = self.release.take()
+            {
                 let _ = release.recv();
             }
             self.calls.lock().unwrap().push(buf.to_vec());
@@ -4341,6 +4355,7 @@ jobs:
             release: Some(release_rx),
             calls: Arc::clone(&calls),
             flushes: Arc::clone(&flushes),
+            block_on_sentinel: true,
             short_first: true,
             wrote_short: false,
         };
@@ -4351,7 +4366,7 @@ jobs:
         let (result_tx, result_rx) = mpsc::channel::<Result<bool, String>>();
         let delivery_gate = Arc::clone(&gate);
         std::thread::spawn(move || {
-            let outcome = match delivery_gate.interpret_line("hello pre-secret\n", false) {
+            let outcome = match delivery_gate.interpret_line("pre-secret\n", false) {
                 Some(InterpretedOutput::Deliver(bytes, sink)) => delivery_gate
                     .deliver(&bytes, false, sink.as_ref())
                     .map_err(|err| err.to_string()),
@@ -4415,8 +4430,7 @@ jobs:
         assert_eq!(flushes.load(std::sync::atomic::Ordering::SeqCst), 0);
         let calls = calls.lock().unwrap();
         assert_eq!(calls.len(), 1, "exactly the admitted write ran");
-        assert!(calls[0].starts_with(b"hello "));
-        assert!(!calls[0].windows(10).any(|w| w == b"pre-secret"));
+        assert_eq!(calls[0], b"[REDACTED]\n");
 
         // A fresh sink works normally afterwards.
         let (fresh_entered_tx, _fresh_entered_rx) = mpsc::channel::<()>();
@@ -4430,6 +4444,7 @@ jobs:
             calls: Arc::clone(&fresh_calls),
             flushes: Arc::clone(&fresh_flushes),
             short_first: false,
+            block_on_sentinel: false,
             wrote_short: false,
         }));
         let (gate3, _, _) = test_gate(Some(fresh_sink), Duration::from_millis(60));
@@ -4458,6 +4473,7 @@ jobs:
             calls: Arc::clone(&calls),
             flushes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             short_first: false,
+            block_on_sentinel: false,
             wrote_short: false,
         };
         let sink: vaelhearth_js::host::StreamSink = Arc::new(Mutex::new(writer));
@@ -4506,6 +4522,7 @@ jobs:
                 calls: Arc::clone(&calls),
                 flushes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 short_first: false,
+                block_on_sentinel: false,
                 wrote_short: false,
             }));
             (sink, calls)
@@ -4708,16 +4725,19 @@ jobs:
         assert_pid_dead(pid);
     }
 
-    /// Real supervisor lifecycle with a shared blocking sink: the child emits an
-    /// accepted mask + secret (whose scrubbed write blocks inside the sink),
-    /// then an accepted line and a queued mask behind it. Timeout must revoke,
-    /// terminate the tree, and return a bounded VH610 (reader detached in the
-    /// admitted write); on release exactly that one scrubbed write completes
-    /// -- no flush, no queued line, no queued mask registration -- while the
-    /// accepted mask remains registered. The child itself must be dead.
+    /// Shared blocking-sink supervisor case: the child emits an accepted mask,
+    /// a secret line (whose scrubbed sentinel write blocks inside the sink),
+    /// an accepted line, and a queued mask behind it. The trigger (per-case
+    /// timeout or cancellation) must revoke, terminate the tree, and return a
+    /// bounded VH610 with the reader detached in the admitted write; after
+    /// release exactly that one scrubbed write completes -- no flush, no queued
+    /// line, no queued mask registration -- while the accepted mask remains
+    /// registered. The sink blocks only on the scrubbed sentinel, so libtest
+    /// banner lines from the re-invoked fixture pass through without blocking
+    /// or registering anything. Cancellation fires only after the child's pid
+    /// handshake, which it writes after flushing all lines.
     #[cfg(windows)]
-    #[test]
-    fn windows_spawn_and_wait_blocked_sink_revokes_queued_mask() {
+    fn run_blocked_sink_case(cancel: bool) {
         let dir = tempfile::tempdir().unwrap();
         let pid_path = dir.path().join("grandchild.pid");
         let (entered_tx, entered_rx) = mpsc::channel::<()>();
@@ -4729,10 +4749,12 @@ jobs:
             release: Some(release_rx),
             calls: Arc::clone(&calls),
             flushes: Arc::clone(&flushes),
+            block_on_sentinel: true,
             short_first: false,
             wrote_short: false,
         }));
         let redactor = SecretRedactor::new();
+        let redactor_for_case = redactor.clone();
         let exe = std::env::current_exe().expect("current test exe");
         let cmd = command_with_parent_path(
             neotales_exec::Command::new(exe)
@@ -4748,21 +4770,26 @@ jobs:
                 ])
                 .current_dir(dir.path()),
         );
+        let (timeout_secs, cancel_when) = if cancel {
+            (None, CancelWhen::PidReady(pid_path.clone()))
+        } else {
+            (Some(2), CancelWhen::Never)
+        };
         let (result_tx, result_rx) = mpsc::channel();
         let started = Instant::now();
         std::thread::spawn(move || {
             let _ = result_tx.send(run_spawn_case_inner(
                 cmd,
-                Some(2),
-                &CancelWhen::Never,
+                timeout_secs,
+                &cancel_when,
                 Some(sink.clone()),
                 Some(sink),
-                redactor.clone(),
+                redactor_for_case,
             ));
         });
         entered_rx
             .recv_timeout(Duration::from_secs(5))
-            .expect("writer entered admitted write");
+            .expect("writer entered sentinel write");
         let (result, effects) = result_rx
             .recv_timeout(Duration::from_secs(10))
             .expect("supervisor returned boundedly");
@@ -4777,8 +4804,6 @@ jobs:
 
         let pid = read_pid(&pid_path, Duration::from_secs(1)).expect("descendant pid");
         assert_pid_dead(pid);
-        // Accepted mask (before the blocking line) registered; queued mask behind
-        // the blocked write never interpreted.
         assert!(
             !redactor
                 .redact_text("x early-secret y")
@@ -4794,8 +4819,108 @@ jobs:
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(flushes.load(std::sync::atomic::Ordering::SeqCst), 0);
         let calls = calls.lock().unwrap();
-        assert_eq!(calls.len(), 1, "only the admitted write may run: {calls:?}");
-        assert_eq!(calls[0], b"[REDACTED]\n");
+        assert_eq!(
+            calls.iter().filter(|call| *call == b"[REDACTED]\n").count(),
+            1,
+            "exactly the admitted sentinel write may run: {calls:?}"
+        );
+        let delivered = String::from_utf8_lossy(&calls.concat());
+        assert!(!delivered.contains("accepted-line"), "{delivered}");
+        assert!(!delivered.contains("early-secret"), "{delivered}");
+    }
+
+    /// Timeout trigger for the shared blocked-sink case.
+    #[cfg(windows)]
+    #[test]
+    fn windows_blocked_sink_timeout_revokes_queued_mask() {
+        run_blocked_sink_case(false);
+    }
+
+    /// Cancellation trigger (after the pid handshake) for the shared case.
+    #[cfg(windows)]
+    #[test]
+    fn windows_blocked_sink_cancellation_revokes_queued_mask() {
+        run_blocked_sink_case(true);
+    }
+
+    /// Matched normal-success control (host-independent): the same emit-block
+    /// child with a non-blocking recording sink runs to completion -- both
+    /// masks register, the secret line is scrubbed, the accepted line is
+    /// delivered, and effects ingest. This is the control the timeout and
+    /// cancellation cases suppress against.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn emit_block_success_control_ingests_effects() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_path = dir.path().join("grandchild.pid");
+        let (entered_tx, _entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        drop(release_tx); // closed release channel: writer never blocks
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let sink: vaelhearth_js::host::StreamSink = Arc::new(Mutex::new(TestWriter {
+            entered: entered_tx,
+            release: Some(release_rx),
+            calls: Arc::clone(&calls),
+            flushes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            block_on_sentinel: false,
+            short_first: false,
+            wrote_short: false,
+        }));
+        let redactor = SecretRedactor::new();
+        let exe = std::env::current_exe().expect("current test exe");
+        let cmd = command_with_parent_path(
+            neotales_exec::Command::new(exe)
+                .args([
+                    "--exact",
+                    "executor::tests::descendant_helper_entry",
+                    "--ignored",
+                    "--nocapture",
+                    "--",
+                    "emit-block",
+                    pid_path.as_os_str().to_str().expect("pid path utf8"),
+                    "1",
+                ])
+                .current_dir(dir.path()),
+        );
+        let (result, effects) = run_spawn_case_inner(
+            cmd,
+            Some(10),
+            &CancelWhen::Never,
+            Some(sink.clone()),
+            Some(sink),
+            redactor.clone(),
+        );
+        assert!(matches!(result, Ok((WaitStatus::Exited(0), _))));
+        assert_eq!(
+            effects.lock().unwrap().masks,
+            vec!["early-secret".to_owned(), "queued-secret".to_owned()]
+        );
+        assert!(
+            !redactor
+                .redact_text("x early-secret y")
+                .contains("early-secret")
+        );
+        assert!(
+            !redactor
+                .redact_text("x queued-secret y")
+                .contains("queued-secret")
+        );
+        let concat = calls.lock().unwrap().concat();
+        let delivered = String::from_utf8_lossy(&concat);
+        assert!(delivered.contains("[REDACTED]"), "{delivered}");
+        assert!(delivered.contains("accepted-line"), "{delivered}");
+        assert!(!delivered.contains("early-secret"), "{delivered}");
+        let pid = read_pid(&pid_path, Duration::from_secs(1)).expect("descendant pid");
+        #[cfg(windows)]
+        assert_pid_dead(pid);
+        #[cfg(unix)]
+        {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Path::new(&format!("/proc/{pid}")).exists() {
+                assert!(Instant::now() < deadline, "child {pid} still alive");
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
     }
 
     /// Normal leader exit still reports its own exit code.
