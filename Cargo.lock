@@ -5077,6 +5077,7 @@ dependencies = [
  "neotales-exec 0.0.0-alpha.3",
  "neotales-exec-script",
  "neotales-run-script",
+ "process-wrap",
  "serde",
  "serde_json",
  "sha2",

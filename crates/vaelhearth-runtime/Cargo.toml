@@ -25,6 +25,7 @@ neotales-env.workspace = true
 neotales-exec.workspace = true
 neotales-exec-script.workspace = true
 neotales-run-script.workspace = true
+process-wrap = { version = "10", default-features = false, features = ["std", "job-object", "process-group"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

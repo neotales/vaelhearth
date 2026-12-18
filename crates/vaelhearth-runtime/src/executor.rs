@@ -10,6 +10,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+#[cfg(any(unix, windows))]
+use process_wrap::std::ChildWrapper;
+
 use indexmap::IndexMap;
 use neotales_env::prepend_path_platform;
 use serde::Serialize;
@@ -1937,26 +1940,174 @@ fn spawn_line_reader<R: Read + Send + 'static>(
     })
 }
 
+/// Rebuilds a [`std::process::Command`] from a [`neotales_exec::Command`].
+///
+/// `neotales-exec` exposes no conversion to a std command, and process-wrap wrapping
+/// (process-tree supervision below) only accepts std commands, so the fields vh sets are
+/// copied through the public getters. The sole caller (`run_process_action`) clears the
+/// wrapper environment before calling, so the rebuilt command starts from a cleared
+/// environment and then applies the wrapper's explicit entries. Current producers (raw
+/// argv tokens and the `neotales-run-script` builders) set only program, arguments,
+/// environment, and working directory -- temp-script paths are already argv entries --
+/// so nothing else is lost; wrapper-only state (raw Windows arguments, custom stdio,
+/// logger hooks, managed timeout/isolation overrides) is not carried over.
+fn std_command_from(cmd: &neotales_exec::Command) -> std::process::Command {
+    let mut std_cmd = std::process::Command::new(cmd.get_program());
+    std_cmd.args(cmd.get_args()).env_clear();
+    for (key, value) in cmd.get_envs() {
+        match value {
+            Some(value) => {
+                std_cmd.env(key, value);
+            }
+            None => {
+                std_cmd.env_remove(key);
+            }
+        }
+    }
+    if let Some(dir) = cmd.get_current_dir() {
+        std_cmd.current_dir(dir);
+    }
+    std_cmd
+}
+
+/// A spawned task child, supervised as a process tree where the platform supports it.
+///
+/// On Windows the child runs in a `process-wrap` job object: the wrapper creates the
+/// process suspended, assigns it to the job, and only then resumes it, so descendants
+/// spawned the moment the child starts are already in the job (no spawn race). On Unix
+/// the child leads a new process group. Other platforms spawn plainly.
+enum SupervisedChild {
+    /// Unsupervised child (platforms without job objects or process groups).
+    #[cfg(not(any(unix, windows)))]
+    Plain(std::process::Child),
+    /// Child in a Windows job object; killing it terminates the whole job.
+    #[cfg(windows)]
+    Job(Box<dyn ChildWrapper>),
+    /// Child leading a Unix process group; killing it signals the whole group.
+    #[cfg(unix)]
+    Group(Box<dyn ChildWrapper>),
+}
+
+/// Spawns `cmd` in a Windows job object so the whole descendant tree can be terminated.
+#[cfg(windows)]
+fn spawn_supervised(cmd: std::process::Command) -> std::io::Result<SupervisedChild> {
+    let mut wrapped = process_wrap::std::CommandWrap::from(cmd);
+    wrapped.wrap(process_wrap::std::JobObject);
+    wrapped.spawn().map(SupervisedChild::Job)
+}
+
+/// Spawns `cmd` as leader of a new Unix process group.
+#[cfg(unix)]
+fn spawn_supervised(cmd: std::process::Command) -> std::io::Result<SupervisedChild> {
+    let mut wrapped = process_wrap::std::CommandWrap::from(cmd);
+    wrapped.wrap(process_wrap::std::ProcessGroup::leader());
+    wrapped.spawn().map(SupervisedChild::Group)
+}
+
+/// Spawns `cmd` plainly on platforms without process-tree supervision.
+#[cfg(not(any(unix, windows)))]
+fn spawn_supervised(mut cmd: std::process::Command) -> std::io::Result<SupervisedChild> {
+    cmd.spawn().map(SupervisedChild::Plain)
+}
+
+impl SupervisedChild {
+    /// Takes the child's captured stdout pipe, if any.
+    fn take_stdout(&mut self) -> Option<std::process::ChildStdout> {
+        match self {
+            #[cfg(not(any(unix, windows)))]
+            Self::Plain(child) => child.stdout.take(),
+            #[cfg(windows)]
+            Self::Job(child) => child.stdout().take(),
+            #[cfg(unix)]
+            Self::Group(child) => child.stdout().take(),
+        }
+    }
+
+    /// Takes the child's captured stderr pipe, if any.
+    fn take_stderr(&mut self) -> Option<std::process::ChildStderr> {
+        match self {
+            #[cfg(not(any(unix, windows)))]
+            Self::Plain(child) => child.stderr.take(),
+            #[cfg(windows)]
+            Self::Job(child) => child.stderr().take(),
+            #[cfg(unix)]
+            Self::Group(child) => child.stderr().take(),
+        }
+    }
+
+    /// Polls the leader process only, preserving prior exit-detection behaviour: a
+    /// leader that exits is reported even if a descendant lingers. On Windows this
+    /// deliberately bypasses the job wrapper's `try_wait`, which would otherwise wait
+    /// for the whole job to empty before reporting the leader's exit.
+    fn try_wait_leader(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        match self {
+            #[cfg(not(any(unix, windows)))]
+            Self::Plain(child) => child.try_wait(),
+            #[cfg(windows)]
+            Self::Job(child) => child.inner_mut().try_wait(),
+            #[cfg(unix)]
+            Self::Group(child) => child.try_wait(),
+        }
+    }
+
+    /// Terminates the whole process tree (job object / process group), falling back to
+    /// the leader alone if the tree signal itself fails.
+    fn kill_tree(&mut self) -> std::io::Result<()> {
+        match self {
+            #[cfg(not(any(unix, windows)))]
+            Self::Plain(child) => child.kill(),
+            #[cfg(windows)]
+            Self::Job(child) => child
+                .start_kill()
+                .or_else(|_| child.inner_mut().start_kill()),
+            #[cfg(unix)]
+            Self::Group(child) => child
+                .start_kill()
+                .or_else(|_| child.inner_mut().start_kill()),
+        }
+    }
+
+    /// Reaps the leader and, where the wrapper supports it, every descendant: on
+    /// Windows this waits for the job to empty, on Unix it reaps the process group.
+    fn wait_reap(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        match self {
+            #[cfg(not(any(unix, windows)))]
+            Self::Plain(child) => child.wait(),
+            #[cfg(windows)]
+            Self::Job(child) => child.wait(),
+            #[cfg(unix)]
+            Self::Group(child) => child.wait(),
+        }
+    }
+}
+
+/// Spawns `cmd` with piped stdout/stderr and polls it for exit, cancellation, and
+/// deadline.
+///
+/// Supervision is armed unconditionally because cancellation (Ctrl-C, fail-fast) can
+/// arrive for a task that has no timeout. On timeout or cancellation the whole process
+/// tree is terminated and reaped *before* the reader threads are joined: descendants
+/// that inherited the pipes are dead by then, so the readers see EOF instead of
+/// blocking until a grandchild exits naturally. Normal leader exit is detected as
+/// before, including joining the readers afterwards.
 fn spawn_and_wait(
-    cmd: neotales_exec::Command,
+    cmd: &neotales_exec::Command,
     timeout_secs: Option<u64>,
     cancellation: &CombinedCancel<'_>,
     label: &str,
     effects: &Arc<Mutex<CommandEffects>>,
     opts: &ExecutionOptions<'_>,
 ) -> Result<WaitStatus, Diagnostic> {
-    let mut child = cmd
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|err| {
-            Diagnostic::new(
-                DiagnosticCategory::Runtime,
-                "VH610",
-                format!("failed to start {label}: {err}"),
-            )
-        })?;
-    let stdout_handle = child.stdout.take().map(|out| {
+    let mut std_cmd = std_command_from(cmd);
+    std_cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = spawn_supervised(std_cmd).map_err(|err| {
+        Diagnostic::new(
+            DiagnosticCategory::Runtime,
+            "VH610",
+            format!("failed to start {label}: {err}"),
+        )
+    })?;
+    let stdout_handle = child.take_stdout().map(|out| {
         spawn_line_reader(
             out,
             false,
@@ -1965,7 +2116,7 @@ fn spawn_and_wait(
             opts.stdout.clone(),
         )
     });
-    let stderr_handle = child.stderr.take().map(|err| {
+    let stderr_handle = child.take_stderr().map(|err| {
         spawn_line_reader(
             err,
             true,
@@ -1977,7 +2128,7 @@ fn spawn_and_wait(
 
     let deadline = timeout_secs.map(|s| Instant::now() + Duration::from_secs(s));
     let wait_status = loop {
-        if let Some(status) = child.try_wait().map_err(|err| {
+        if let Some(status) = child.try_wait_leader().map_err(|err| {
             Diagnostic::new(
                 DiagnosticCategory::Runtime,
                 "VH610",
@@ -1987,13 +2138,13 @@ fn spawn_and_wait(
             break WaitStatus::Exited(status.code().unwrap_or(1));
         }
         if cancellation.is_cancelled() {
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = child.kill_tree();
+            let _ = child.wait_reap();
             break WaitStatus::Cancelled;
         }
         if deadline.is_some_and(|d| Instant::now() >= d) {
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = child.kill_tree();
+            let _ = child.wait_reap();
             break WaitStatus::TimedOut;
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -2225,7 +2376,7 @@ fn run_process_action(
         cmd = cmd.env(k, v);
     }
     let effects = Arc::new(Mutex::new(CommandEffects::default()));
-    let wait = spawn_and_wait(cmd, timeout_secs, cancel, &label, &effects, opts)?;
+    let wait = spawn_and_wait(&cmd, timeout_secs, cancel, &label, &effects, opts)?;
     let collected = effects
         .lock()
         .map_or_else(|_| CommandEffects::default(), |g| g.clone());
@@ -2592,5 +2743,193 @@ jobs:
         let report = execute_job_plan(&project, &job_plan, &opts).unwrap();
         assert!(report.succeeded());
         assert_eq!(report.steps[0].outcome, TaskOutcome::Succeeded);
+    }
+
+    /// Clears the environment like the production caller, keeping only `PATH` (and
+    /// `SystemRoot` on Windows) so the test shell can find its own tools.
+    #[cfg(any(unix, windows))]
+    fn command_with_parent_path(mut cmd: neotales_exec::Command) -> neotales_exec::Command {
+        cmd = cmd.env_clear();
+        if let Some(path) = std::env::var_os("PATH") {
+            cmd = cmd.env("PATH", path);
+        }
+        #[cfg(windows)]
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            cmd = cmd.env("SystemRoot", root);
+        }
+        cmd
+    }
+
+    /// Builds a leader that spawns a long-lived grandchild inheriting the captured
+    /// pipes: `sh` + `sleep` on Unix, `cmd` + `ping` on Windows. Killing only the
+    /// leader leaves the grandchild holding the pipes open.
+    #[cfg(any(unix, windows))]
+    fn grandchild_command(cwd: &Path, pid_path: &Path) -> neotales_exec::Command {
+        #[cfg(unix)]
+        let script = format!("sleep 30 & echo $! > {}; wait", pid_path.display());
+        #[cfg(unix)]
+        let cmd = neotales_exec::Command::new("/bin/sh")
+            .args(["-c", &script])
+            .current_dir(cwd);
+        #[cfg(windows)]
+        let _ = pid_path;
+        #[cfg(windows)]
+        let cmd = neotales_exec::Command::new("cmd")
+            .args(["/d", "/C", "ping -n 31 127.0.0.1 > nul"])
+            .current_dir(cwd);
+        command_with_parent_path(cmd)
+    }
+
+    /// Builds a short-lived leader exiting with code 3.
+    #[cfg(any(unix, windows))]
+    fn exiting_command(cwd: &Path) -> neotales_exec::Command {
+        #[cfg(unix)]
+        let cmd = neotales_exec::Command::new("/bin/sh")
+            .args(["-c", "exit 3"])
+            .current_dir(cwd);
+        #[cfg(windows)]
+        let cmd = neotales_exec::Command::new("cmd")
+            .args(["/d", "/C", "exit /b 3"])
+            .current_dir(cwd);
+        command_with_parent_path(cmd)
+    }
+
+    /// Runs `spawn_and_wait` with minimal options, optionally cancelling after a delay.
+    #[cfg(any(unix, windows))]
+    fn run_spawn_case(
+        cmd: &neotales_exec::Command,
+        timeout_secs: Option<u64>,
+        cancel_after: Option<Duration>,
+    ) -> (WaitStatus, Duration) {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("vaelenv.yaml");
+        let redactor = SecretRedactor::new();
+        let policy = CapabilityPolicy::AllowAll;
+        let cancel = TaskCancellation::new();
+        let group_cancel = TaskCancellation::new();
+        let overrides = BTreeMap::new();
+        let inputs = BTreeMap::new();
+        let empty: Vec<String> = Vec::new();
+        let opts = ExecutionOptions {
+            project_root: dir.path(),
+            entry_path: &entry,
+            context: "default",
+            dry_run: false,
+            force: false,
+            max_parallel: None,
+            cwd_override: None,
+            cancellation: &cancel,
+            policy: &policy,
+            redactor: &redactor,
+            cli_dotenvs: &empty,
+            cli_overrides: &overrides,
+            inputs: &inputs,
+            passthrough_args: &empty,
+            tool_bin_dirs: &empty,
+            tool_bridge: None,
+            ospm_bridge: None,
+            state_bridge: None,
+            state_scope_prefix: None,
+            vault_bridge: None,
+            inventory_bridge: None,
+            secret_resolver: None,
+            js_module_policy: vaelhearth_js::JsModulePolicy::default(),
+            stdout: None,
+            stderr: None,
+        };
+        if let Some(delay) = cancel_after {
+            let canceller = cancel.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(delay);
+                canceller.cancel();
+            });
+        }
+        let combined = CombinedCancel::new(&cancel, &group_cancel);
+        let effects = Arc::new(Mutex::new(CommandEffects::default()));
+        let started = Instant::now();
+        let status = spawn_and_wait(cmd, timeout_secs, &combined, "test", &effects, &opts).unwrap();
+        (status, started.elapsed())
+    }
+
+    /// Asserts the recorded grandchild pid is gone, polling briefly for the kernel
+    /// to finish reaping it.
+    #[cfg(unix)]
+    fn assert_grandchild_dead(pid_path: &Path) {
+        let text = std::fs::read_to_string(pid_path).expect("grandchild pid file");
+        let pid: u32 = text.trim().parse().expect("grandchild pid");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let alive = {
+                #[cfg(target_os = "linux")]
+                {
+                    Path::new(&format!("/proc/{pid}")).exists()
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    std::process::Command::new("/bin/kill")
+                        .args(["-0", &pid.to_string()])
+                        .status()
+                        .is_ok_and(|status| status.success())
+                }
+            };
+            if !alive {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "grandchild {pid} still alive after tree termination"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Regression: a timeout must terminate descendants holding the pipes, not just
+    /// the leader, so `spawn_and_wait` returns at the deadline instead of blocking
+    /// until the grandchild exits naturally.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn timeout_terminates_grandchild_holding_pipes() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_path = dir.path().join("grandchild.pid");
+        let cmd = grandchild_command(dir.path(), &pid_path);
+        let (status, elapsed) = run_spawn_case(&cmd, Some(1), None);
+        assert!(matches!(status, WaitStatus::TimedOut));
+        assert!(
+            elapsed < Duration::from_secs(6),
+            "timeout took too long: {elapsed:?}"
+        );
+        #[cfg(unix)]
+        assert_grandchild_dead(&pid_path);
+    }
+
+    /// Regression: cancellation takes the same tree-termination path as timeout.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn cancellation_terminates_grandchild_holding_pipes() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_path = dir.path().join("grandchild.pid");
+        let cmd = grandchild_command(dir.path(), &pid_path);
+        let (status, elapsed) = run_spawn_case(&cmd, None, Some(Duration::from_millis(300)));
+        assert!(matches!(status, WaitStatus::Cancelled));
+        assert!(
+            elapsed < Duration::from_secs(6),
+            "cancellation took too long: {elapsed:?}"
+        );
+        #[cfg(unix)]
+        assert_grandchild_dead(&pid_path);
+    }
+
+    /// Normal leader exit still reports its own exit code under supervision.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn supervised_child_reports_leader_exit_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let cmd = exiting_command(dir.path());
+        let (status, elapsed) = run_spawn_case(&cmd, Some(10), None);
+        assert!(matches!(status, WaitStatus::Exited(3)));
+        assert!(
+            elapsed < Duration::from_secs(6),
+            "exit took too long: {elapsed:?}"
+        );
     }
 }
